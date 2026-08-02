@@ -360,6 +360,55 @@ async fn assert_thread_not_loaded(manager: &ThreadManager, thread_id: ThreadId) 
     }
 }
 
+async fn start_terminal_v2_child(harness: &AgentControlHarness) -> (ThreadId, Arc<CodexThread>) {
+    let (parent_thread_id, _parent_thread) = harness.start_thread().await;
+    let child_thread_id = harness
+        .spawn_anonymous_child(parent_thread_id, SpawnAgentOptions::default())
+        .await;
+    let child_thread = harness
+        .manager
+        .get_thread(child_thread_id)
+        .await
+        .expect("spawned V2 child should be loaded");
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let status = child_thread.agent_status().await;
+            if child_thread.session.active_turn.lock().await.is_some()
+                || matches!(
+                    status,
+                    AgentStatus::Completed(_) | AgentStatus::Errored(_) | AgentStatus::Interrupted
+                )
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("initial V2 child input should start or finish");
+    child_thread
+        .session
+        .abort_all_tasks(TurnAbortReason::Interrupted)
+        .await;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                child_thread.agent_status().await,
+                AgentStatus::Completed(_) | AgentStatus::Errored(_) | AgentStatus::Interrupted
+            ) && child_thread.session.active_turn.lock().await.is_none()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("V2 child should become terminal and idle");
+
+    (child_thread_id, child_thread)
+}
+
 #[tokio::test]
 async fn send_input_errors_when_manager_dropped() {
     let control = AgentControl::default();
@@ -582,6 +631,224 @@ async fn send_input_submits_user_message() {
         .into_iter()
         .find(|entry| *entry == expected);
     assert_eq!(captured, Some(expected));
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_invalid_type)]
+async fn v2_send_input_holds_transition_through_started_admission() {
+    let (home, mut config) = test_config().await;
+    let _ = config.features.enable(Feature::MultiAgentV2);
+    config.multi_agent_v2.max_concurrent_threads_per_session = 2;
+    let harness = AgentControlHarness::new_with_config(home, config).await;
+    let (child_thread_id, child_thread) = start_terminal_v2_child(&harness).await;
+    let admission_gate = child_thread
+        .session
+        .pending_user_message_admissions
+        .hold_admission_for_test()
+        .await;
+    let committed_before = child_thread
+        .session
+        .pending_user_message_admissions
+        .committed_count_for_test();
+    let input = text_input("guarded V2 delivery");
+    let expected_op = Op::from(input.clone());
+    let parent_turn_id = "parent-turn-guarded".to_string();
+    let control = harness.control.clone();
+    let resume_config = harness.config.clone();
+    let expected_parent_turn_id = parent_turn_id.clone();
+    let delivery = tokio::spawn(async move {
+        let transition = control
+            .activate_v2_agent(resume_config, child_thread_id)
+            .await
+            .expect("terminal V2 child should activate");
+        control
+            .send_v2_input(child_thread_id, &transition, input, Some(parent_turn_id))
+            .await
+    });
+
+    timeout(Duration::from_secs(5), async {
+        while child_thread
+            .session
+            .pending_user_message_admissions
+            .committed_count_for_test()
+            == committed_before
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("V2 user input should enter the target channel");
+    assert!(
+        child_thread
+            .session
+            .pending_user_message_admissions
+            .has_pending()
+    );
+    assert!(
+        harness
+            .manager
+            .captured_ops()
+            .contains(&(child_thread_id, expected_op))
+    );
+
+    let custody_control = harness.control.clone();
+    let mut eviction_custody = tokio::spawn(async move {
+        custody_control
+            .acquire_v2_agent_subtree_transition_custody(vec![child_thread_id])
+            .await
+    });
+    assert!(
+        timeout(Duration::from_millis(100), &mut eviction_custody)
+            .await
+            .is_err(),
+        "transition custody must remain held before Started/Steered admission"
+    );
+
+    drop(admission_gate);
+    let submission_id = timeout(Duration::from_secs(5), delivery)
+        .await
+        .expect("V2 delivery should finish after admission")
+        .expect("V2 delivery task should not panic")
+        .expect("V2 delivery should be admitted");
+    assert!(!submission_id.is_empty());
+    drop(
+        timeout(Duration::from_secs(5), eviction_custody)
+            .await
+            .expect("eviction custody should proceed after admission")
+            .expect("custody task should not panic"),
+    );
+    assert!(
+        !child_thread
+            .session
+            .pending_user_message_admissions
+            .has_pending()
+    );
+    assert!(
+        child_thread
+            .session
+            .pending_user_message_admissions
+            .observed_parent_turn_ids_for_test()
+            .contains(&Some(expected_parent_turn_id))
+    );
+    child_thread
+        .session
+        .abort_all_tasks(TurnAbortReason::Interrupted)
+        .await;
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_invalid_type)]
+async fn cancelled_v2_send_input_remains_charged_until_target_admission() {
+    let (home, mut config) = test_config().await;
+    let _ = config.features.enable(Feature::MultiAgentV2);
+    config.multi_agent_v2.max_concurrent_threads_per_session = 2;
+    let harness = AgentControlHarness::new_with_config(home, config).await;
+    let (child_thread_id, child_thread) = start_terminal_v2_child(&harness).await;
+    let admission_gate = child_thread
+        .session
+        .pending_user_message_admissions
+        .hold_admission_for_test()
+        .await;
+    let committed_before = child_thread
+        .session
+        .pending_user_message_admissions
+        .committed_count_for_test();
+    let input = text_input("cancelled V2 delivery");
+    let expected_op = Op::from(input.clone());
+    let parent_turn_id = "parent-turn-cancelled".to_string();
+    let expected_parent_turn_id = parent_turn_id.clone();
+    let control = harness.control.clone();
+    let resume_config = harness.config.clone();
+    let delivery = tokio::spawn(async move {
+        let transition = control
+            .activate_v2_agent(resume_config, child_thread_id)
+            .await
+            .expect("terminal V2 child should activate");
+        control
+            .send_v2_input(child_thread_id, &transition, input, Some(parent_turn_id))
+            .await
+    });
+
+    timeout(Duration::from_secs(5), async {
+        while child_thread
+            .session
+            .pending_user_message_admissions
+            .committed_count_for_test()
+            == committed_before
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("V2 user input should enter the target channel before cancellation");
+    delivery.abort();
+    assert!(
+        delivery
+            .await
+            .expect_err("delivery should be cancelled")
+            .is_cancelled()
+    );
+    assert!(
+        child_thread
+            .session
+            .pending_user_message_admissions
+            .has_pending(),
+        "target Session must retain the marker after caller cancellation"
+    );
+    assert!(
+        child_thread
+            .has_active_turn_or_pending_mailbox_input()
+            .await
+    );
+    assert!(
+        harness
+            .manager
+            .captured_ops()
+            .contains(&(child_thread_id, expected_op))
+    );
+
+    let state = harness
+        .control
+        .upgrade()
+        .expect("thread manager should be live");
+    let err = match harness
+        .control
+        .reserve_v2_residency_slot(&state, &harness.config, /*protected_thread_id*/ None)
+        .await
+    {
+        Err(err) => err,
+        Ok(_) => panic!("pending admission must remain charged at the residency limit"),
+    };
+    assert_matches!(
+        err.details(),
+        CodexErrorDetails::AgentLimitReached { max_threads } if *max_threads == 1
+    );
+    assert!(harness.manager.get_thread(child_thread_id).await.is_ok());
+
+    drop(admission_gate);
+    timeout(Duration::from_secs(5), async {
+        while child_thread
+            .session
+            .pending_user_message_admissions
+            .has_pending()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("target handler should complete admission after the barrier releases");
+    assert!(
+        child_thread
+            .session
+            .pending_user_message_admissions
+            .observed_parent_turn_ids_for_test()
+            .contains(&Some(expected_parent_turn_id))
+    );
+    assert!(harness.manager.get_thread(child_thread_id).await.is_ok());
+    child_thread
+        .session
+        .abort_all_tasks(TurnAbortReason::Interrupted)
+        .await;
 }
 
 #[tokio::test]

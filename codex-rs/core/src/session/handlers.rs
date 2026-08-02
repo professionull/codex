@@ -81,6 +81,7 @@ pub async fn realtime_conversation_list_voices(sess: &Session, sub_id: String) {
     .await;
 }
 
+#[cfg_attr(test, allow(clippy::await_holding_invalid_type))]
 pub async fn user_input_or_turn(
     sess: &Arc<Session>,
     sub_id: String,
@@ -88,6 +89,14 @@ pub async fn user_input_or_turn(
     client_user_message_id: Option<String>,
     parent_turn_id: Option<String>,
 ) {
+    #[cfg(test)]
+    sess.pending_user_message_admissions
+        .record_parent_turn_id_for_test(parent_turn_id.clone());
+    #[cfg(test)]
+    let _admission_gate = sess
+        .pending_user_message_admissions
+        .hold_admission_for_test()
+        .await;
     let admission = user_input_or_turn_inner(
         sess,
         sub_id.clone(),
