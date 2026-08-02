@@ -746,6 +746,136 @@ async fn ensure_v2_agent_loaded_reloads_registered_unloaded_agent() {
 }
 
 #[tokio::test]
+async fn eviction_first_then_activation_reloads_history_and_delivers() {
+    let (home, mut config) = test_config().await;
+    let _ = config.features.enable(Feature::MultiAgentV2);
+    let _ = config.features.enable(Feature::Sqlite);
+    config.multi_agent_v2.max_concurrent_threads_per_session = 2;
+    let harness = AgentControlHarness::new_with_config(home, config).await;
+    let (parent_thread_id, _parent_thread) = harness.start_paginated_thread().await;
+    let agent_path = AgentPath::try_from("/root/worker").expect("agent path");
+    let spawned_agent = harness
+        .control
+        .spawn_agent_with_metadata(
+            harness.config.clone(),
+            text_input("hello child"),
+            Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                parent_thread_id,
+                depth: 1,
+                agent_path: Some(agent_path.clone()),
+                agent_nickname: None,
+                agent_role: None,
+            })),
+            SpawnAgentOptions {
+                parent_thread_id: Some(parent_thread_id),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("spawn_agent should succeed");
+    let child_thread = harness
+        .manager
+        .get_thread(spawned_agent.thread_id)
+        .await
+        .expect("child thread should exist");
+    persist_thread_for_tree_resume(&child_thread, "child persisted before eviction").await;
+    let child_turn = child_thread.session.new_default_turn().await;
+    child_thread
+        .session
+        .send_event(
+            child_turn.as_ref(),
+            EventMsg::TurnComplete(TurnCompleteEvent {
+                turn_id: child_turn.sub_id.clone(),
+                started_at: None,
+                last_agent_message: Some("done".to_string()),
+                error: None,
+                completed_at: None,
+                duration_ms: None,
+                time_to_first_token_ms: None,
+            }),
+        )
+        .await;
+    *child_thread.session.active_turn.lock().await = None;
+    assert_eq!(
+        child_thread.agent_status().await,
+        AgentStatus::Completed(Some("done".to_string()))
+    );
+
+    let state = harness
+        .control
+        .upgrade()
+        .expect("thread manager should be live");
+    let eviction_slot = harness
+        .control
+        .reserve_v2_residency_slot(&state, &harness.config, /*protected_thread_id*/ None)
+        .await
+        .expect("eviction-first reservation should succeed");
+    assert_eq!(child_thread.agent_status().await, AgentStatus::Shutdown);
+    assert_thread_not_loaded(&harness.manager, spawned_agent.thread_id).await;
+    drop(eviction_slot);
+
+    let activation = harness
+        .control
+        .activate_v2_agent(harness.config.clone(), spawned_agent.thread_id)
+        .await
+        .expect("activation should reload the durably registered child");
+    let reloaded = harness
+        .manager
+        .get_thread(spawned_agent.thread_id)
+        .await
+        .expect("child should be loaded after eviction-first activation");
+    assert!(history_contains_text(
+        reloaded.session.clone_history().await.raw_items(),
+        "child persisted before eviction"
+    ));
+
+    let communication = InterAgentCommunication::new(
+        AgentPath::root(),
+        agent_path,
+        Vec::new(),
+        "delivery after eviction-first reload".to_string(),
+        /*trigger_turn*/ false,
+    );
+    let submission_id = harness
+        .control
+        .send_inter_agent_communication(
+            spawned_agent.thread_id,
+            communication.clone(),
+            AgentCommunicationContext::new(AgentCommunicationKind::Message, ThreadId::new()),
+            /*parent_turn_id*/ None,
+        )
+        .await
+        .expect("reloaded child should accept delivery");
+    assert!(!submission_id.is_empty());
+    drop(activation);
+
+    let expected = (
+        spawned_agent.thread_id,
+        Op::InterAgentCommunication { communication },
+    );
+    assert_eq!(
+        harness
+            .manager
+            .captured_ops()
+            .into_iter()
+            .find(|entry| *entry == expected),
+        Some(expected)
+    );
+    timeout(Duration::from_secs(2), async {
+        while !reloaded
+            .session
+            .input_queue
+            .has_pending_mailbox_items()
+            .await
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("submitted delivery should reach the reloaded child mailbox");
+}
+
+#[tokio::test]
 async fn resume_agent_from_rollout_does_not_reopen_v2_descendants() {
     let (home, mut config) = test_config().await;
     let _ = config.features.enable(Feature::MultiAgentV2);
