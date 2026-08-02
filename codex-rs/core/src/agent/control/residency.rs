@@ -9,9 +9,14 @@ use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::SessionSource;
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::Weak;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::OwnedMutexGuard;
 use tracing::warn;
 
 #[derive(Default)]
@@ -22,12 +27,52 @@ pub(super) struct V2Residency {
 #[derive(Default)]
 struct V2ResidencyState {
     residents: VecDeque<ThreadId>,
+    evicting: HashSet<ThreadId>,
     pending_slots: usize,
+    transition_gates: HashMap<ThreadId, Weak<AsyncMutex<()>>>,
+}
+
+/// Exclusive custody of one resident while it is loaded or activated.
+///
+/// Callers that will submit work keep this guard from before the load check until the submission
+/// has entered the thread's queue. Eviction uses the same guard for its final unloadability check,
+/// shutdown, and removal.
+pub(crate) struct V2AgentActivation {
+    _guard: OwnedMutexGuard<()>,
 }
 
 pub(super) struct V2ResidencySlot {
     residency: Arc<V2Residency>,
     active: bool,
+}
+
+struct V2EvictionCandidate {
+    residency: Arc<V2Residency>,
+    thread_id: ThreadId,
+    active: bool,
+}
+
+impl V2EvictionCandidate {
+    fn removed(mut self) {
+        self.residency
+            .finish_eviction(self.thread_id, /*restore*/ false);
+        self.active = false;
+    }
+
+    fn restore(mut self) {
+        self.residency
+            .finish_eviction(self.thread_id, /*restore*/ true);
+        self.active = false;
+    }
+}
+
+impl Drop for V2EvictionCandidate {
+    fn drop(&mut self) {
+        if self.active {
+            self.residency
+                .finish_eviction(self.thread_id, /*restore*/ true);
+        }
+    }
 }
 
 impl V2ResidencySlot {
@@ -114,7 +159,13 @@ impl V2Residency {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.residents.len().saturating_add(state.pending_slots) >= capacity {
+        if state
+            .residents
+            .len()
+            .saturating_add(state.evicting.len())
+            .saturating_add(state.pending_slots)
+            >= capacity
+        {
             return false;
         }
         state.pending_slots += 1;
@@ -122,25 +173,28 @@ impl V2Residency {
     }
 
     async fn try_unload_one_resident(
-        &self,
+        self: &Arc<Self>,
         manager: &Arc<ThreadManagerState>,
         protected_thread_id: Option<ThreadId>,
     ) -> bool {
         let candidates_to_scan = self.resident_count();
         for _ in 0..candidates_to_scan {
-            let Some(candidate_thread_id) = self.pop_lru_candidate(protected_thread_id) else {
+            let Some(candidate) = self.pop_lru_candidate(protected_thread_id) else {
                 return false;
             };
+            let candidate_thread_id = candidate.thread_id;
+            let _transition = self.activate(candidate_thread_id).await;
             let Some(candidate_thread) = manager
                 .get_thread(candidate_thread_id)
                 .await
                 .ok()
                 .filter(|thread| is_resident_candidate(thread))
             else {
+                candidate.removed();
                 continue;
             };
             if !is_unloadable(candidate_thread.as_ref()).await {
-                self.touch(candidate_thread_id);
+                candidate.restore();
                 continue;
             }
             candidate_thread.ensure_rollout_materialized().await;
@@ -148,13 +202,43 @@ impl V2Residency {
                 warn!(
                     "failed to shut down v2 resident thread before unloading {candidate_thread_id}: {err}"
                 );
-                self.touch(candidate_thread_id);
+                candidate.restore();
                 continue;
             }
             let _ = manager.remove_thread(&candidate_thread_id).await;
+            candidate.removed();
             return true;
         }
         false
+    }
+
+    pub(super) async fn activate(&self, thread_id: ThreadId) -> V2AgentActivation {
+        let gate = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .transition_gates
+                .retain(|_, gate| gate.strong_count() > 0);
+            match state
+                .transition_gates
+                .get(&thread_id)
+                .and_then(Weak::upgrade)
+            {
+                Some(gate) => gate,
+                None => {
+                    let gate = Arc::new(AsyncMutex::new(()));
+                    state
+                        .transition_gates
+                        .insert(thread_id, Arc::downgrade(&gate));
+                    gate
+                }
+            }
+        };
+        V2AgentActivation {
+            _guard: gate.lock_owned().await,
+        }
     }
 
     fn resident_count(&self) -> usize {
@@ -165,7 +249,10 @@ impl V2Residency {
             .len()
     }
 
-    fn pop_lru_candidate(&self, protected_thread_id: Option<ThreadId>) -> Option<ThreadId> {
+    fn pop_lru_candidate(
+        self: &Arc<Self>,
+        protected_thread_id: Option<ThreadId>,
+    ) -> Option<V2EvictionCandidate> {
         let mut state = self
             .state
             .lock()
@@ -177,9 +264,24 @@ impl V2Residency {
                 state.residents.push_back(candidate_thread_id);
                 continue;
             }
-            return Some(candidate_thread_id);
+            state.evicting.insert(candidate_thread_id);
+            return Some(V2EvictionCandidate {
+                residency: Arc::clone(self),
+                thread_id: candidate_thread_id,
+                active: true,
+            });
         }
         None
+    }
+
+    fn finish_eviction(&self, thread_id: ThreadId, restore: bool) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.evicting.remove(&thread_id) && restore {
+            touch_resident(&mut state.residents, thread_id);
+        }
     }
 
     fn touch(&self, thread_id: ThreadId) {
@@ -187,15 +289,23 @@ impl V2Residency {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        touch_resident(&mut state.residents, thread_id);
+        // An activation can acquire the transition gate just before an eviction selects the
+        // same resident. Leave the in-flight marker authoritative; the blocked eviction will
+        // restore and touch the resident after its final recheck observes the activation.
+        if !state.evicting.contains(&thread_id) {
+            touch_resident(&mut state.residents, thread_id);
+        }
     }
 
     fn remove(&self, thread_id: ThreadId) {
-        self.state
+        let mut state = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
             .residents
             .retain(|resident_thread_id| *resident_thread_id != thread_id);
+        state.evicting.remove(&thread_id);
     }
 
     fn commit_slot(&self, thread_id: ThreadId) {
