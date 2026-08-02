@@ -66,7 +66,14 @@ use std::task::Context;
 use std::task::Poll;
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio::net::TcpListener;
 use tokio::sync::Notify;
+use tokio_tungstenite::accept_hdr_async_with_config;
+use tokio_tungstenite::tungstenite::extensions::ExtensionsConfig;
+use tokio_tungstenite::tungstenite::extensions::compression::deflate::DeflateConfig;
+use tokio_tungstenite::tungstenite::handshake::server::Request;
+use tokio_tungstenite::tungstenite::handshake::server::Response;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tracing::Event;
 use tracing::Subscriber;
 use tracing::field::Visit;
@@ -101,6 +108,96 @@ fn websocket_shutdown_prevents_late_turn_session_restore() {
 
     let cached = client.take_cached_websocket_session();
     assert!(!cached.last_response_from_untraced_warmup);
+}
+
+#[tokio::test]
+async fn websocket_shutdown_closes_connection_returned_by_late_turn_drop() -> anyhow::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept websocket client");
+        let mut extensions = ExtensionsConfig::default();
+        extensions.permessage_deflate = Some(DeflateConfig::default());
+        let mut config = WebSocketConfig::default();
+        config.extensions = extensions;
+        let callback = |_request: &Request, response: Response| Ok(response);
+        let mut websocket = accept_hdr_async_with_config(stream, callback, Some(config))
+            .await
+            .expect("accept websocket handshake");
+        let _ = accepted_tx.send(());
+        let _ = websocket.next().await;
+        let _ = closed_tx.send(());
+    });
+
+    let mut provider =
+        create_oss_provider_with_base_url(&format!("http://{address}/v1"), WireApi::Responses);
+    provider.supports_websockets = true;
+    let client = ModelClient::new(
+        /*auth_manager*/ None,
+        AgentIdentityAuthPolicy::JwtOnly,
+        ThreadId::new(),
+        provider,
+        SessionSource::Cli,
+        "test_originator".to_string(),
+        /*model_verbosity*/ None,
+        /*enable_request_compression*/ false,
+        /*include_timing_metrics*/ false,
+        /*beta_features_header*/ None,
+        /*concurrent_reasoning_summaries_enabled*/ false,
+        /*attestation_provider*/ None,
+        HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+    );
+    let responses_metadata = test_responses_metadata_for_client(
+        &client,
+        /*turn_id*/ None,
+        format!("{}:0", client.state.thread_id),
+        /*parent_thread_id*/ None,
+        TestCodexResponsesRequestKind::WebsocketConnection,
+    );
+
+    let mut completed_turn = client.new_session();
+    completed_turn
+        .preconnect_websocket(&test_session_telemetry(), &responses_metadata)
+        .await?;
+    accepted_rx.await.expect("server should accept websocket");
+    drop(completed_turn);
+    assert!(
+        client
+            .state
+            .cached_websocket_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .connection
+            .is_some(),
+        "completed turn should cache its live websocket"
+    );
+
+    // A successor can own the checked-out connection while shutdown proceeds. Keep the model
+    // client itself alive and drop only this turn after shutdown, matching the production race.
+    let late_turn = client.new_session();
+    assert!(late_turn.websocket_session.connection.is_some());
+    client.shutdown_cached_websocket_session();
+    drop(late_turn);
+
+    assert!(
+        client
+            .state
+            .cached_websocket_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .connection
+            .is_none(),
+        "late turn drop must not restore the websocket cache"
+    );
+    tokio::time::timeout(Duration::from_secs(2), closed_rx)
+        .await
+        .expect("server should observe websocket closure")
+        .expect("closure observer should remain alive");
+    server_task.await?;
+    drop(client);
+    Ok(())
 }
 
 fn test_model_client_with_thread_id(
