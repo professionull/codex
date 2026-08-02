@@ -2476,7 +2476,33 @@ fn mcp_server_status_updated_accepts_missing_thread_id() {
 }
 
 #[test]
-fn mcp_server_status_updated_serializes_failure_reason() {
+fn mcp_server_status_updated_serializes_reauthentication_failure_reason() {
+    let notification =
+        ServerNotification::McpServerStatusUpdated(McpServerStatusUpdatedNotification {
+            thread_id: Some("thread-1".to_string()),
+            name: "expired-oauth".to_string(),
+            status: McpServerStartupState::Failed,
+            error: Some("OAuth credentials expired".to_string()),
+            failure_reason: Some(McpServerStartupFailureReason::ReauthenticationRequired),
+        });
+
+    assert_eq!(
+        serde_json::to_value(notification).expect("notification should serialize"),
+        json!({
+            "method": "mcpServer/startupStatus/updated",
+            "params": {
+                "threadId": "thread-1",
+                "name": "expired-oauth",
+                "status": "failed",
+                "error": "OAuth credentials expired",
+                "failureReason": "reauthenticationRequired",
+            },
+        })
+    );
+}
+
+#[test]
+fn mcp_server_status_updated_serializes_resource_exhausted_failure_reason() {
     let notification =
         ServerNotification::McpServerStatusUpdated(McpServerStatusUpdatedNotification {
             thread_id: Some("thread-1".to_string()),
@@ -2498,6 +2524,19 @@ fn mcp_server_status_updated_serializes_failure_reason() {
                 "failureReason": "resourceExhausted",
             },
         })
+    );
+}
+
+#[test]
+fn mcp_server_startup_failure_reason_schema_preserves_wire_values() {
+    let schema = schemars::schema_for!(McpServerStartupFailureReason);
+
+    assert_eq!(
+        schema.schema.enum_values,
+        Some(vec![
+            json!("reauthenticationRequired"),
+            json!("resourceExhausted"),
+        ])
     );
 }
 
