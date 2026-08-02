@@ -87,10 +87,16 @@ impl Handler {
             )
             .await;
         let agent_control = session.services.agent_control.clone();
-        let result = agent_control
-            .send_input(receiver_thread_id, input_items)
-            .await
-            .map_err(|err| collab_agent_error(receiver_thread_id, err));
+        let result = if let Some(activation) = _activation.as_ref() {
+            agent_control
+                .send_v2_input(receiver_thread_id, activation, input_items)
+                .await
+        } else {
+            agent_control
+                .send_legacy_input(receiver_thread_id, input_items)
+                .await
+        }
+        .map_err(|err| collab_agent_error(receiver_thread_id, err));
         drop(_activation);
         let status = session
             .services

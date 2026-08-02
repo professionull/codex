@@ -26,6 +26,7 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::Weak;
 use tokio::sync::Mutex;
+use tokio::sync::MutexGuard;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
@@ -245,6 +246,77 @@ mod tests {
         assert_eq!(results, vec![true, false, true, false]);
     }
 
+    #[tokio::test]
+    async fn explicit_subscription_promotes_inherited_and_is_never_demoted() {
+        let manager = ThreadStateManager::new();
+        let thread_id = ThreadId::new();
+        let connection_id = ConnectionId(7);
+        manager
+            .connection_initialized(connection_id, ConnectionCapabilities::default())
+            .await;
+
+        manager
+            .try_ensure_connection_subscribed(
+                thread_id,
+                connection_id,
+                /*experimental_raw_events*/ false,
+                ThreadSubscriptionProvenance::InheritedAuto,
+            )
+            .await
+            .expect("inherited subscription");
+        assert_eq!(
+            manager.subscribed_connection_ids(thread_id).await,
+            vec![connection_id]
+        );
+        assert_eq!(
+            manager
+                .explicitly_subscribed_connection_ids(thread_id)
+                .await,
+            Vec::<ConnectionId>::new()
+        );
+
+        manager
+            .try_ensure_connection_subscribed(
+                thread_id,
+                connection_id,
+                /*experimental_raw_events*/ false,
+                ThreadSubscriptionProvenance::Explicit,
+            )
+            .await
+            .expect("explicit promotion");
+        manager
+            .try_ensure_connection_subscribed(
+                thread_id,
+                connection_id,
+                /*experimental_raw_events*/ false,
+                ThreadSubscriptionProvenance::InheritedAuto,
+            )
+            .await
+            .expect("later inherited attachment");
+        assert_eq!(
+            manager
+                .explicitly_subscribed_connection_ids(thread_id)
+                .await,
+            vec![connection_id]
+        );
+
+        assert!(
+            manager
+                .unsubscribe_connection_from_thread(thread_id, connection_id)
+                .await
+        );
+        assert_eq!(
+            manager.subscribed_connection_ids(thread_id).await,
+            Vec::new()
+        );
+        assert_eq!(
+            manager
+                .explicitly_subscribed_connection_ids(thread_id)
+                .await,
+            Vec::new()
+        );
+    }
+
     fn thread_settings(model: &str) -> ThreadSettings {
         ThreadSettings {
             cwd: AbsolutePathBuf::from_absolute_path("/tmp").expect("absolute path"),
@@ -276,6 +348,7 @@ mod tests {
 struct ThreadEntry {
     state: Arc<Mutex<ThreadState>>,
     connection_ids: HashSet<ConnectionId>,
+    explicit_connection_ids: HashSet<ConnectionId>,
     has_connections_watcher: watch::Sender<bool>,
 }
 
@@ -284,6 +357,7 @@ impl Default for ThreadEntry {
         Self {
             state: Arc::new(Mutex::new(ThreadState::default())),
             connection_ids: HashSet::new(),
+            explicit_connection_ids: HashSet::new(),
             has_connections_watcher: watch::channel(false).0,
         }
     }
@@ -309,6 +383,69 @@ struct ThreadStateManagerInner {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ConnectionCapabilities {
     pub(crate) request_attestation: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ThreadSubscriptionProvenance {
+    Explicit,
+    InheritedAuto,
+}
+
+#[derive(Default)]
+pub(crate) struct PendingThreadUnloads {
+    state: Mutex<PendingThreadUnloadState>,
+}
+
+#[derive(Default)]
+pub(crate) struct PendingThreadUnloadState {
+    individual_thread_ids: HashSet<ThreadId>,
+    subtree_leases: HashMap<ThreadId, Weak<()>>,
+}
+
+pub(crate) struct PendingSubtreeUnloadLease {
+    _token: Arc<()>,
+}
+
+impl PendingThreadUnloads {
+    pub(crate) async fn lock(&self) -> MutexGuard<'_, PendingThreadUnloadState> {
+        self.state.lock().await
+    }
+}
+
+impl PendingThreadUnloadState {
+    pub(crate) fn contains(&mut self, thread_id: &ThreadId) -> bool {
+        self.subtree_leases
+            .retain(|_, token| token.strong_count() > 0);
+        self.individual_thread_ids.contains(thread_id)
+            || self
+                .subtree_leases
+                .get(thread_id)
+                .is_some_and(|token| token.strong_count() > 0)
+    }
+
+    pub(crate) fn insert(&mut self, thread_id: ThreadId) {
+        self.individual_thread_ids.insert(thread_id);
+    }
+
+    pub(crate) fn remove(&mut self, thread_id: &ThreadId) {
+        self.individual_thread_ids.remove(thread_id);
+        if self
+            .subtree_leases
+            .get(thread_id)
+            .is_some_and(|token| token.strong_count() == 0)
+        {
+            self.subtree_leases.remove(thread_id);
+        }
+    }
+
+    pub(crate) fn reserve_subtree(&mut self, thread_ids: &[ThreadId]) -> PendingSubtreeUnloadLease {
+        let token = Arc::new(());
+        for thread_id in thread_ids {
+            self.subtree_leases
+                .insert(*thread_id, Arc::downgrade(&token));
+        }
+        PendingSubtreeUnloadLease { _token: token }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -380,6 +517,24 @@ impl ThreadStateManager {
             .threads
             .get(&thread_id)
             .map(|thread_entry| thread_entry.connection_ids.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) async fn explicitly_subscribed_connection_ids(
+        &self,
+        thread_id: ThreadId,
+    ) -> Vec<ConnectionId> {
+        let state = self.state.lock().await;
+        state
+            .threads
+            .get(&thread_id)
+            .map(|thread_entry| {
+                thread_entry
+                    .explicit_connection_ids
+                    .iter()
+                    .copied()
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -496,6 +651,7 @@ impl ThreadStateManager {
             }
             if let Some(thread_entry) = state.threads.get_mut(&thread_id) {
                 thread_entry.connection_ids.remove(&connection_id);
+                thread_entry.explicit_connection_ids.remove(&connection_id);
                 thread_entry.update_has_connections();
             }
         };
@@ -518,6 +674,7 @@ impl ThreadStateManager {
         thread_id: ThreadId,
         connection_id: ConnectionId,
         experimental_raw_events: bool,
+        provenance: ThreadSubscriptionProvenance,
     ) -> Option<Arc<Mutex<ThreadState>>> {
         let thread_state = {
             let mut state = self.state.lock().await;
@@ -531,6 +688,9 @@ impl ThreadStateManager {
                 .insert(thread_id);
             let thread_entry = state.threads.entry(thread_id).or_default();
             thread_entry.connection_ids.insert(connection_id);
+            if matches!(provenance, ThreadSubscriptionProvenance::Explicit) {
+                thread_entry.explicit_connection_ids.insert(connection_id);
+            }
             thread_entry.update_has_connections();
             thread_entry.state.clone()
         };
@@ -559,6 +719,7 @@ impl ThreadStateManager {
             .insert(thread_id);
         let thread_entry = state.threads.entry(thread_id).or_default();
         thread_entry.connection_ids.insert(connection_id);
+        thread_entry.explicit_connection_ids.insert(connection_id);
         thread_entry.update_has_connections();
         true
     }
@@ -574,6 +735,7 @@ impl ThreadStateManager {
             for thread_id in &thread_ids {
                 if let Some(thread_entry) = state.threads.get_mut(thread_id) {
                     thread_entry.connection_ids.remove(&connection_id);
+                    thread_entry.explicit_connection_ids.remove(&connection_id);
                     thread_entry.update_has_connections();
                 }
             }

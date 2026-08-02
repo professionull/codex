@@ -1,3 +1,5 @@
+use crate::V2AgentSubtreeTransitionGuard;
+use crate::V2AgentTransitionGuard;
 use crate::agent::AgentStatus;
 use crate::config::ConstraintResult;
 use crate::elicitation::ElicitationRegistration;
@@ -5,6 +7,7 @@ use crate::session::SessionIo;
 use crate::session::SessionSettingsUpdate;
 use crate::session::SteerInputError;
 use crate::session::session::Session;
+use crate::user_message_admission::UserMessageAdmission;
 use codex_exec_server::SelectedCapabilityRootsStatus;
 use codex_features::Feature;
 use codex_otel::SessionTelemetry;
@@ -25,6 +28,7 @@ use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AdditionalContextEntry;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::Event;
+use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::RolloutItem;
@@ -226,6 +230,40 @@ impl CodexThread {
         self.io.submit(op).await
     }
 
+    /// Submit inter-agent communication and wait until it is visible in the
+    /// recipient's in-memory mailbox and to unload checks. Callers may retain
+    /// transition custody across this await to keep runtime eviction from
+    /// crossing message admission.
+    pub(crate) async fn submit_inter_agent_communication_and_wait_for_admission(
+        &self,
+        communication: InterAgentCommunication,
+    ) -> CodexResult<String> {
+        let submission_id = crate::session::new_submission_id();
+        let (pending_admission, admission) = self
+            .session
+            .pending_inter_agent_communication_admissions
+            .register(submission_id.clone());
+        self.io
+            .submit_with_id(Submission {
+                id: submission_id.clone(),
+                op: Op::InterAgentCommunication { communication },
+                client_user_message_id: None,
+                trace: None,
+            })
+            .await?;
+        // Once the submission is in the target channel, caller cancellation
+        // must not erase its unload-protection marker before the handler sees it.
+        pending_admission.commit();
+        tokio::select! {
+            biased;
+            result = admission => {
+                result.map_err(|_| CodexErr::InternalAgentDied)?;
+                Ok(submission_id)
+            },
+            () = self.io.session_loop_termination.clone() => Err(CodexErr::InternalAgentDied),
+        }
+    }
+
     /// Returns the session telemetry handle for thread-scoped production instrumentation.
     pub fn session_telemetry(&self) -> SessionTelemetry {
         self.session.services.session_telemetry.clone()
@@ -233,6 +271,33 @@ impl CodexThread {
 
     pub async fn shutdown_and_wait(&self) -> CodexResult<()> {
         self.io.shutdown_and_wait().await
+    }
+
+    /// Acquire this agent tree's transition custody for `thread_id` without
+    /// loading it. Runtime eviction holds this while it verifies and unloads a
+    /// subtree so V2 delivery cannot cross the teardown boundary.
+    pub async fn acquire_v2_agent_transition_custody(
+        &self,
+        thread_id: ThreadId,
+    ) -> V2AgentTransitionGuard {
+        self.session
+            .services
+            .agent_control
+            .acquire_v2_agent_transition_custody(thread_id)
+            .await
+    }
+
+    /// Acquire transition custody for a fixed agent subtree without loading
+    /// any of its threads.
+    pub async fn acquire_v2_agent_subtree_transition_custody(
+        &self,
+        thread_ids: Vec<ThreadId>,
+    ) -> V2AgentSubtreeTransitionGuard {
+        self.session
+            .services
+            .agent_control
+            .acquire_v2_agent_subtree_transition_custody(thread_ids)
+            .await
     }
 
     /// Wait until the underlying session loop has terminated.
@@ -294,13 +359,8 @@ impl CodexThread {
             .await
     }
 
-    /// Waits for Core to begin processing user input while retaining the
-    /// submission ID assigned before admission.
-    ///
-    /// Codex 0.146 predates the explicit user-message admission channel. Its
-    /// agent-status watch is the durable boundary available to the backport:
-    /// an idle thread must leave its previous status after submission, while
-    /// an already-running thread is protected from unload by that status.
+    /// Waits for Core to admit user input while retaining the submission ID
+    /// assigned before admission.
     pub async fn submit_user_input_and_wait_for_admission_with_submission_id(
         &self,
         op: Op,
@@ -312,20 +372,58 @@ impl CodexThread {
                 "user message admission requires user input".to_string(),
             ));
         }
-        let mut status = self.subscribe_status();
-        let already_running = matches!(*status.borrow(), AgentStatus::Running);
-        let submission_id = self
-            .submit_user_input_with_client_user_message_id(op, trace, client_user_message_id)
+        self.session
+            .services
+            .agent_control
+            .ensure_execution_capacity_for_op(self.session.thread_id(), &op)
             .await?;
-        if already_running {
-            return Ok(submission_id);
-        }
+        self.submit_user_input_after_capacity_check_and_wait_for_admission(
+            op,
+            trace,
+            client_user_message_id,
+        )
+        .await
+        .map(|(submission_id, _admission)| submission_id)
+    }
 
-        status
-            .changed()
-            .await
-            .map_err(|_| CodexErr::InternalAgentDied)?;
-        Ok(submission_id)
+    /// Submit already-capacity-checked user input and wait until Core has
+    /// started or steered a turn. The accepted submission remains visible to
+    /// unload checks if the caller is cancelled while waiting.
+    pub(crate) async fn submit_user_input_after_capacity_check_and_wait_for_admission(
+        &self,
+        op: Op,
+        trace: Option<W3cTraceContext>,
+        client_user_message_id: Option<String>,
+    ) -> CodexResult<(String, UserMessageAdmission)> {
+        if !matches!(op, Op::UserInput { .. }) {
+            return Err(CodexErr::InvalidRequest(
+                "user message admission requires user input".to_string(),
+            ));
+        }
+        let submission_id = crate::session::new_submission_id();
+        let (pending_admission, admission) = self
+            .session
+            .pending_user_message_admissions
+            .register(submission_id.clone());
+        self.io
+            .submit_with_id(Submission {
+                id: submission_id.clone(),
+                op,
+                client_user_message_id,
+                trace,
+            })
+            .await?;
+        // Once the submission is in the target channel, caller cancellation
+        // must not erase its unload-protection marker before the handler sees it.
+        pending_admission.commit();
+        tokio::select! {
+            biased;
+            result = admission => {
+                let admission = result.map_err(|_| CodexErr::InternalAgentDied)??;
+                Ok((submission_id, admission))
+            },
+            () = self.io.session_loop_termination.clone() => Err(CodexErr::InternalAgentDied),
+        }
     }
 
     /// Returns whether this thread has admitted work or queued mailbox input

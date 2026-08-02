@@ -110,7 +110,12 @@ pub(crate) async fn handle_message_string_tool(
     let result = session
         .services
         .agent_control
-        .send_inter_agent_communication(receiver_thread_id, mode.apply(communication), context)
+        .send_inter_agent_communication(
+            receiver_thread_id,
+            &_activation,
+            mode.apply(communication),
+            context,
+        )
         .await
         .map_err(|err| collab_agent_error(receiver_thread_id, err));
     drop(_activation);

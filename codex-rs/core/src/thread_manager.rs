@@ -1223,6 +1223,14 @@ impl ThreadManager {
 }
 
 impl ThreadManagerState {
+    pub(crate) fn record_op_for_test(&self, thread_id: ThreadId, op: &Op) {
+        if let Some(ops_log) = &self.ops_log
+            && let Ok(mut log) = ops_log.lock()
+        {
+            log.push((thread_id, op.clone()));
+        }
+    }
+
     pub(crate) fn agent_graph_store(&self) -> Option<Arc<dyn AgentGraphStore>> {
         self.agent_graph_store.clone()
     }
@@ -1314,11 +1322,7 @@ impl ThreadManagerState {
     /// Send an operation to a thread by ID.
     pub(crate) async fn send_op(&self, thread_id: ThreadId, op: Op) -> CodexResult<String> {
         let thread = self.get_thread(thread_id).await?;
-        if let Some(ops_log) = &self.ops_log
-            && let Ok(mut log) = ops_log.lock()
-        {
-            log.push((thread_id, op.clone()));
-        }
+        self.record_op_for_test(thread_id, &op);
         thread.submit(op).await
     }
 

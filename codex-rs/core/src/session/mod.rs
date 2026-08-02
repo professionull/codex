@@ -864,7 +864,7 @@ impl SessionIo {
 ///
 /// Some use cases take advantage of the fact that these are UUID7 which
 /// encodes a timestamp, so think carefully before changing this.
-fn new_submission_id() -> String {
+pub(crate) fn new_submission_id() -> String {
     Uuid::now_v7().to_string()
 }
 
@@ -1191,7 +1191,7 @@ impl Session {
     }
 
     pub(crate) async fn route_realtime_text_input(self: &Arc<Self>, text: String) {
-        handlers::user_input_or_turn_inner(
+        let _ = handlers::user_input_or_turn_inner(
             self,
             Uuid::now_v7().to_string(),
             Op::UserInput {
@@ -1839,13 +1839,20 @@ impl Session {
         self.services
             .rollout_thread_trace
             .record_tool_call_event(turn_context.sub_id.clone(), &legacy_source);
+        let parent_transition = self
+            .acquire_parent_transition_for_terminal_event(turn_context, &legacy_source)
+            .await;
         let event = Event {
             id: turn_context.sub_id.clone(),
             msg,
         };
         self.send_event_raw(event).await;
-        self.maybe_notify_parent_of_terminal_turn(turn_context, &legacy_source)
-            .await;
+        self.maybe_notify_parent_of_terminal_turn(
+            turn_context,
+            &legacy_source,
+            parent_transition.as_ref(),
+        )
+        .await;
         self.maybe_mirror_event_text_to_realtime(&legacy_source)
             .await;
         self.maybe_clear_realtime_handoff_for_event(&legacy_source)
@@ -1865,10 +1872,35 @@ impl Session {
     }
 
     /// Forwards terminal turn events from spawned MultiAgentV2 children to their direct parent.
+    async fn acquire_parent_transition_for_terminal_event(
+        &self,
+        turn_context: &TurnContext,
+        msg: &EventMsg,
+    ) -> Option<crate::V2AgentTransitionGuard> {
+        if turn_context.multi_agent_version != MultiAgentVersion::V2
+            || !matches!(msg, EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_))
+        {
+            return None;
+        }
+        let SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            parent_thread_id, ..
+        }) = &turn_context.session_source
+        else {
+            return None;
+        };
+        Some(
+            self.services
+                .agent_control
+                .acquire_v2_agent_transition_custody(*parent_thread_id)
+                .await,
+        )
+    }
+
     async fn maybe_notify_parent_of_terminal_turn(
         &self,
         turn_context: &TurnContext,
         msg: &EventMsg,
+        parent_transition: Option<&crate::V2AgentTransitionGuard>,
     ) {
         if turn_context.multi_agent_version != MultiAgentVersion::V2 {
             return;
@@ -1903,12 +1935,17 @@ impl Session {
         if !is_final(&status) {
             return;
         }
+        let Some(parent_transition) = parent_transition else {
+            debug!("missing parent transition custody for terminal V2 child event");
+            return;
+        };
 
         self.forward_child_completion_to_parent(
             turn_context,
             *parent_thread_id,
             child_agent_path,
             status,
+            parent_transition,
         )
         .await;
     }
@@ -1920,6 +1957,7 @@ impl Session {
         parent_thread_id: ThreadId,
         child_agent_path: &codex_protocol::AgentPath,
         status: AgentStatus,
+        parent_transition: &crate::V2AgentTransitionGuard,
     ) {
         let Some(parent_agent_path) = child_agent_path
             .as_str()
@@ -1955,7 +1993,12 @@ impl Session {
         if let Err(err) = self
             .services
             .agent_control
-            .send_inter_agent_communication(parent_thread_id, communication, context)
+            .send_inter_agent_communication(
+                parent_thread_id,
+                parent_transition,
+                communication,
+                context,
+            )
             .await
         {
             debug!("failed to notify parent thread {parent_thread_id}: {err}");
@@ -4021,6 +4064,10 @@ impl Session {
 
     pub(crate) async fn has_active_turn_or_pending_mailbox_input(&self) -> bool {
         self.active_turn.lock().await.is_some()
+            || self.pending_user_message_admissions.has_pending()
+            || self
+                .pending_inter_agent_communication_admissions
+                .has_pending()
             || self.input_queue.has_pending_mailbox_items().await
     }
 

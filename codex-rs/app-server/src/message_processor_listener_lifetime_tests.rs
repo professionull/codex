@@ -20,11 +20,21 @@ use codex_app_server_protocol::InitializeResponse;
 use codex_app_server_protocol::JSONRPCRequest;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ServerNotification;
+use codex_app_server_protocol::ThreadLoadedListParams;
+use codex_app_server_protocol::ThreadLoadedListResponse;
+use codex_app_server_protocol::ThreadReadParams;
+use codex_app_server_protocol::ThreadReadResponse;
+use codex_app_server_protocol::ThreadResumeParams;
+use codex_app_server_protocol::ThreadResumeResponse;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_protocol::ThreadStatus;
+use codex_app_server_protocol::ThreadUnsubscribeParams;
+use codex_app_server_protocol::ThreadUnsubscribeResponse;
+use codex_app_server_protocol::ThreadUnsubscribeStatus;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
+use codex_app_server_protocol::TurnStatus;
 use codex_app_server_protocol::UserInput;
 use codex_arg0::Arg0DispatchPaths;
 use codex_config::CloudConfigBundleLoader;
@@ -35,6 +45,7 @@ use codex_exec_server::EnvironmentManager;
 use codex_feedback::CodexFeedback;
 use codex_login::AuthManager;
 use codex_protocol::ThreadId;
+use codex_protocol::protocol::AgentStatus;
 use codex_protocol::protocol::SessionSource;
 use core_test_support::responses;
 use serde_json::json;
@@ -52,6 +63,10 @@ const CALL_ONE: &str = "spawn-listener-lifetime-worker-one";
 const PARENT_TWO: &str = "spawn the second listener lifetime worker";
 const CHILD_TWO: &str = "complete the second listener lifetime task";
 const CALL_TWO: &str = "spawn-listener-lifetime-worker-two";
+const WARM_ROOT_PROMPT: &str = "spawn the warm-root lifetime worker";
+const WARM_CHILD_PROMPT: &str = "complete the warm-root lifetime task";
+const WARM_CALL_ID: &str = "spawn-warm-root-lifetime-worker";
+const CONSUME_COMPLETION_PROMPT: &str = "consume the queued child completion";
 
 struct LifecycleHarness {
     _server: MockServer,
@@ -228,6 +243,191 @@ fn v2_eviction_releases_app_server_listener_thread_reference() -> Result<()> {
     )
 }
 
+#[test]
+fn warm_root_pressure_cascades_terminal_descendants_without_losing_history() -> Result<()> {
+    run_current_thread_test_with_stack(
+        "warm_root_pressure_cascades_terminal_descendants_without_losing_history",
+        async {
+            let server = responses::start_mock_server().await;
+            mount_spawn_sequence(
+                &server,
+                WARM_ROOT_PROMPT,
+                WARM_CHILD_PROMPT,
+                WARM_CALL_ID,
+                "warm_root",
+            )
+            .await?;
+            mount_completion_consuming_turn(&server).await;
+            let mut harness = LifecycleHarness::new(server).await?;
+            let ThreadStartResponse { thread, .. } = harness
+                .request(ClientRequest::ThreadStart {
+                    request_id: RequestId::Integer(20),
+                    params: ThreadStartParams::default(),
+                })
+                .await;
+            let root_thread_id = ThreadId::from_string(&thread.id)?;
+            harness.start_turn(21, &thread.id, WARM_ROOT_PROMPT).await;
+
+            let (thread_manager, _, _) = harness
+                .processor
+                .thread_processor
+                .listener_lifetime_test_handles();
+            let child_thread_id = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(child_thread_id) = thread_manager
+                        .list_thread_ids()
+                        .await
+                        .into_iter()
+                        .find(|thread_id| *thread_id != root_thread_id)
+                    {
+                        break child_thread_id;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("V2 child should be created");
+            let child_thread = thread_manager
+                .get_thread(child_thread_id)
+                .await
+                .expect("created child should remain loaded");
+            let root_runtime = thread_manager
+                .get_thread(root_thread_id)
+                .await
+                .expect("warm root should remain loaded");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let child_completed = matches!(
+                        child_thread.agent_status().await,
+                        AgentStatus::Completed(Some(ref message)) if message == "child complete"
+                    );
+                    let completion_visible = root_runtime
+                        .has_active_turn_or_pending_mailbox_input()
+                        .await;
+                    if child_completed && completion_visible {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("child completion should enter the root mailbox before consumption");
+            harness
+                .start_turn(22, &thread.id, CONSUME_COMPLETION_PROMPT)
+                .await;
+
+            unsubscribe(&mut harness, 23, &thread.id).await;
+            let _: ThreadResumeResponse = harness
+                .request(ClientRequest::ThreadResume {
+                    request_id: RequestId::Integer(24),
+                    params: ThreadResumeParams {
+                        thread_id: child_thread_id.to_string(),
+                        ..Default::default()
+                    },
+                })
+                .await;
+
+            let mut filler_root_ids = Vec::new();
+            for request_id in 25..28 {
+                let ThreadStartResponse { thread, .. } = harness
+                    .request(ClientRequest::ThreadStart {
+                        request_id: RequestId::Integer(request_id),
+                        params: ThreadStartParams::default(),
+                    })
+                    .await;
+                unsubscribe(&mut harness, request_id + 20, &thread.id).await;
+                filler_root_ids.push(thread.id);
+            }
+
+            let ThreadStartResponse {
+                thread: first_pressure,
+                ..
+            } = harness
+                .request(ClientRequest::ThreadStart {
+                    request_id: RequestId::Integer(60),
+                    params: ThreadStartParams::default(),
+                })
+                .await;
+            let loaded = loaded_thread_ids(&mut harness, 61).await;
+            assert!(loaded.contains(&thread.id));
+            assert!(loaded.contains(&child_thread_id.to_string()));
+            assert_eq!(loaded.len(), 5);
+
+            unsubscribe(&mut harness, 62, &first_pressure.id).await;
+            unsubscribe(&mut harness, 63, &child_thread_id.to_string()).await;
+            let ThreadStartResponse {
+                thread: second_pressure,
+                ..
+            } = harness
+                .request(ClientRequest::ThreadStart {
+                    request_id: RequestId::Integer(64),
+                    params: ThreadStartParams::default(),
+                })
+                .await;
+
+            let loaded = loaded_thread_ids(&mut harness, 65).await;
+            assert_eq!(loaded.len(), 4);
+            assert!(!loaded.contains(&thread.id));
+            assert!(!loaded.contains(&child_thread_id.to_string()));
+            assert!(loaded.contains(&second_pressure.id));
+            assert_eq!(
+                filler_root_ids
+                    .iter()
+                    .filter(|thread_id| loaded.contains(thread_id))
+                    .count(),
+                2
+            );
+
+            let ThreadReadResponse { thread: child, .. } = harness
+                .request(ClientRequest::ThreadRead {
+                    request_id: RequestId::Integer(66),
+                    params: ThreadReadParams {
+                        thread_id: child_thread_id.to_string(),
+                        include_turns: true,
+                    },
+                })
+                .await;
+            assert_eq!(child.status, ThreadStatus::NotLoaded);
+            assert!(
+                child
+                    .turns
+                    .iter()
+                    .any(|turn| turn.status == TurnStatus::Completed)
+            );
+            assert_eq!(
+                loaded_thread_ids(&mut harness, 67).await,
+                loaded,
+                "durable thread/read must not reload an evicted child runtime"
+            );
+
+            harness.shutdown().await;
+            Ok(())
+        },
+    )
+}
+
+async fn unsubscribe(harness: &mut LifecycleHarness, request_id: i64, thread_id: &str) {
+    let response: ThreadUnsubscribeResponse = harness
+        .request(ClientRequest::ThreadUnsubscribe {
+            request_id: RequestId::Integer(request_id),
+            params: ThreadUnsubscribeParams {
+                thread_id: thread_id.to_string(),
+            },
+        })
+        .await;
+    assert_eq!(response.status, ThreadUnsubscribeStatus::Unsubscribed);
+}
+
+async fn loaded_thread_ids(harness: &mut LifecycleHarness, request_id: i64) -> Vec<String> {
+    let response: ThreadLoadedListResponse = harness
+        .request(ClientRequest::ThreadLoadedList {
+            request_id: RequestId::Integer(request_id),
+            params: ThreadLoadedListParams::default(),
+        })
+        .await;
+    response.data
+}
+
 fn run_current_thread_test_with_stack<F>(name: &str, future: F) -> Result<()>
 where
     F: Future<Output = Result<()>> + Send + 'static,
@@ -309,6 +509,24 @@ async fn mount_spawn_sequence(
     )
     .await;
     Ok(())
+}
+
+async fn mount_completion_consuming_turn(server: &MockServer) {
+    responses::mount_sse_once_match(
+        server,
+        move |request: &wiremock::Request| {
+            let body = String::from_utf8_lossy(&request.body);
+            body.contains(CONSUME_COMPLETION_PROMPT)
+                && body.contains("Message Type: FINAL_ANSWER")
+                && body.contains("child complete")
+        },
+        responses::sse(vec![
+            responses::ev_response_created("response-completion-consumed"),
+            responses::ev_assistant_message("message-completion-consumed", "completion consumed"),
+            responses::ev_completed("response-completion-consumed"),
+        ]),
+    )
+    .await;
 }
 
 fn request_from_client_request(request: ClientRequest) -> JSONRPCRequest {
