@@ -212,6 +212,7 @@ struct ModelClientState {
     attestation_provider: Option<Arc<dyn AttestationProvider>>,
     disable_websockets: AtomicBool,
     agent_identity_session_fallback: AgentIdentitySessionFallback,
+    websocket_shutdown: AtomicBool,
     cached_websocket_session: StdMutex<WebsocketSession>,
 }
 
@@ -463,6 +464,7 @@ impl ModelClient {
                 attestation_provider,
                 disable_websockets: AtomicBool::new(false),
                 agent_identity_session_fallback: AgentIdentitySessionFallback::default(),
+                websocket_shutdown: AtomicBool::new(false),
                 cached_websocket_session: StdMutex::new(WebsocketSession::default()),
             }),
             agent_identity_policy,
@@ -511,11 +513,28 @@ impl ModelClient {
     }
 
     fn store_cached_websocket_session(&self, websocket_session: WebsocketSession) {
+        let mut cached_websocket_session = self
+            .state
+            .cached_websocket_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.state.websocket_shutdown.load(Ordering::Acquire) {
+            *cached_websocket_session = websocket_session;
+        }
+    }
+
+    /// Permanently closes the session-scoped Responses WebSocket cache.
+    ///
+    /// A turn may still own a checked-out [`WebsocketSession`] while shutdown is requested. The
+    /// flag is set before clearing the cache so a later [`ModelClientSession::drop`] cannot restore
+    /// that checked-out connection after shutdown has completed.
+    pub(crate) fn shutdown_cached_websocket_session(&self) {
+        self.state.websocket_shutdown.store(true, Ordering::Release);
         *self
             .state
             .cached_websocket_session
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = websocket_session;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = WebsocketSession::default();
     }
 
     pub(crate) fn force_http_fallback(

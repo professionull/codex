@@ -88,6 +88,21 @@ fn test_model_client(session_source: SessionSource) -> ModelClient {
     test_model_client_with_thread_id(ThreadId::new(), session_source)
 }
 
+#[test]
+fn websocket_shutdown_prevents_late_turn_session_restore() {
+    let client = test_model_client(SessionSource::Cli);
+    let mut turn_session = client.new_session();
+    turn_session
+        .websocket_session
+        .last_response_from_untraced_warmup = true;
+
+    client.shutdown_cached_websocket_session();
+    drop(turn_session);
+
+    let cached = client.take_cached_websocket_session();
+    assert!(!cached.last_response_from_untraced_warmup);
+}
+
 fn test_model_client_with_thread_id(
     thread_id: ThreadId,
     session_source: SessionSource,
