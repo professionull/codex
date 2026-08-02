@@ -4,6 +4,7 @@ use crate::command_exec::StartCommandExecParams;
 use crate::config_manager::ConfigManager;
 use crate::error_code::INPUT_TOO_LARGE_ERROR_CODE;
 use crate::error_code::invalid_params;
+use crate::error_code::resource_exhausted;
 use crate::models::supported_models;
 use crate::outgoing_message::ConnectionId;
 use crate::outgoing_message::ConnectionRequestId;
@@ -580,9 +581,95 @@ use token_usage_replay::send_thread_token_usage_update_to_connection;
 fn resolve_request_cwd(cwd: Option<PathBuf>) -> Result<Option<AbsolutePathBuf>, JSONRPCErrorError> {
     cwd.map(|cwd| {
         AbsolutePathBuf::relative_to_current_dir(path_utils::normalize_for_native_workdir(cwd))
-            .map_err(|err| invalid_request(format!("invalid cwd: {err}")))
+            .map_err(request_cwd_resolution_error)
     })
     .transpose()
+}
+
+fn request_cwd_resolution_error(err: IoError) -> JSONRPCErrorError {
+    if is_file_descriptor_exhaustion(&err) {
+        resource_exhausted(format!(
+            "resource exhausted while resolving cwd (file descriptors): {err}"
+        ))
+    } else if err.kind() == std::io::ErrorKind::InvalidInput {
+        invalid_request(format!("invalid cwd: {err}"))
+    } else {
+        internal_error(format!("failed to resolve cwd: {err}"))
+    }
+}
+
+fn is_file_descriptor_exhaustion(err: &IoError) -> bool {
+    #[cfg(unix)]
+    if matches!(err.raw_os_error(), Some(code) if code == libc::EMFILE || code == libc::ENFILE) {
+        return true;
+    }
+
+    // Windows ERROR_TOO_MANY_OPEN_FILES.
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(4) {
+        return true;
+    }
+
+    false
+}
+
+#[cfg(test)]
+mod request_cwd_tests {
+    use super::*;
+    use crate::error_code::INTERNAL_ERROR_CODE;
+    use crate::error_code::INVALID_REQUEST_ERROR_CODE;
+    use crate::error_code::OVERLOADED_ERROR_CODE;
+
+    #[cfg(unix)]
+    #[test]
+    fn file_descriptor_exhaustion_is_not_reported_as_invalid_cwd() {
+        for raw_os_error in [libc::EMFILE, libc::ENFILE] {
+            let error = request_cwd_resolution_error(IoError::from_raw_os_error(raw_os_error));
+
+            assert_eq!(error.code, OVERLOADED_ERROR_CODE);
+            assert!(
+                error
+                    .message
+                    .starts_with("resource exhausted while resolving cwd (file descriptors):")
+            );
+            assert!(!error.message.contains("invalid cwd"));
+            assert_eq!(
+                error.data,
+                Some(serde_json::json!({ "reason": "resourceExhausted" }))
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_descriptor_exhaustion_is_not_reported_as_invalid_cwd() {
+        let error = request_cwd_resolution_error(IoError::from_raw_os_error(4));
+
+        assert_eq!(error.code, OVERLOADED_ERROR_CODE);
+        assert!(!error.message.contains("invalid cwd"));
+    }
+
+    #[test]
+    fn invalid_cwd_input_remains_an_invalid_request() {
+        let error = request_cwd_resolution_error(IoError::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid path",
+        ));
+
+        assert_eq!(error.code, INVALID_REQUEST_ERROR_CODE);
+        assert_eq!(error.message, "invalid cwd: invalid path");
+    }
+
+    #[test]
+    fn other_cwd_io_errors_are_internal_errors() {
+        let error = request_cwd_resolution_error(IoError::new(
+            std::io::ErrorKind::PermissionDenied,
+            "cwd unavailable",
+        ));
+
+        assert_eq!(error.code, INTERNAL_ERROR_CODE);
+        assert_eq!(error.message, "failed to resolve cwd: cwd unavailable");
+    }
 }
 
 fn resolve_turn_environment_selections(

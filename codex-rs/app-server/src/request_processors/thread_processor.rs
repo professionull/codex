@@ -1264,6 +1264,14 @@ impl ThreadRequestProcessor {
                 DynamicToolSpec::Namespace(namespace) => namespace.tools.len(),
             })
             .sum();
+        let _thread_list_state_permit = listener_task_context
+            .thread_list_state_permit
+            .acquire()
+            .await
+            .map_err(|err| {
+                internal_error(format!("failed to acquire thread list state permit: {err}"))
+            })?;
+        super::thread_lifecycle::trim_warm_retained_root_threads(&listener_task_context).await;
         let mut thread_extension_init = ExtensionDataInit::new();
         if !selected_capability_roots.is_empty() {
             thread_extension_init.insert(selected_capability_roots);
@@ -3206,6 +3214,9 @@ impl ThreadRequestProcessor {
         }
 
         let response_history = thread_history.clone();
+
+        let listener_task_context = self.listener_task_context();
+        super::thread_lifecycle::trim_warm_retained_root_threads(&listener_task_context).await;
 
         match self
             .thread_manager

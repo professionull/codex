@@ -23,6 +23,12 @@ pub(crate) fn internal_error(message: impl Into<String>) -> JSONRPCErrorError {
     error(INTERNAL_ERROR_CODE, message)
 }
 
+pub(crate) fn resource_exhausted(message: impl Into<String>) -> JSONRPCErrorError {
+    let mut error = error(OVERLOADED_ERROR_CODE, message);
+    error.data = Some(serde_json::json!({ "reason": "resourceExhausted" }));
+    error
+}
+
 fn error(code: i64, message: impl Into<String>) -> JSONRPCErrorError {
     JSONRPCErrorError {
         code,

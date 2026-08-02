@@ -19,6 +19,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::LazyLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 #[cfg(unix)]
@@ -52,6 +54,10 @@ use rmcp::transport::child_process::TokioChildProcess;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::BufReader;
 use tokio::process::Command;
+#[cfg(unix)]
+use tokio::sync::OwnedSemaphorePermit;
+#[cfg(unix)]
+use tokio::sync::Semaphore;
 use tracing::info;
 use tracing::warn;
 
@@ -216,6 +222,62 @@ impl StdioServerLauncher for LocalStdioServerLauncher {
 #[cfg(unix)]
 const PROCESS_GROUP_TERM_GRACE_PERIOD: Duration = Duration::from_secs(2);
 
+// Keep enough descriptors available for turns, rollout persistence, network clients, and
+// diagnostics. A local stdio server owns three parent-side pipes on macOS and typically an
+// additional pidfd on Linux. This is a last-resort process-wide guard; normal thread lifecycle
+// cleanup should release permits well before this budget is reached.
+#[cfg(unix)]
+const MIN_RESERVED_PROCESS_FDS: usize = 96;
+#[cfg(target_os = "linux")]
+const LOCAL_STDIO_FDS_PER_SERVER: usize = 4;
+#[cfg(all(unix, not(target_os = "linux")))]
+const LOCAL_STDIO_FDS_PER_SERVER: usize = 3;
+
+#[cfg(unix)]
+static LOCAL_STDIO_PROCESS_BUDGET: LazyLock<Option<Arc<Semaphore>>> = LazyLock::new(|| {
+    local_stdio_server_capacity().map(|capacity| Arc::new(Semaphore::new(capacity)))
+});
+
+#[cfg(unix)]
+fn local_stdio_server_capacity() -> Option<usize> {
+    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+    // SAFETY: getrlimit initializes `limit` when it returns zero.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: the successful call above initialized `limit`.
+    let soft_limit = unsafe { limit.assume_init() }.rlim_cur;
+    if soft_limit == libc::RLIM_INFINITY {
+        return None;
+    }
+    let soft_limit = usize::try_from(soft_limit).ok()?;
+    Some(local_stdio_server_capacity_for_limit(soft_limit))
+}
+
+#[cfg(unix)]
+fn local_stdio_server_capacity_for_limit(soft_limit: usize) -> usize {
+    let reserved = MIN_RESERVED_PROCESS_FDS.max(soft_limit / 4);
+    soft_limit
+        .saturating_sub(reserved)
+        .checked_div(LOCAL_STDIO_FDS_PER_SERVER)
+        .unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn acquire_local_stdio_budget_permit() -> io::Result<Option<OwnedSemaphorePermit>> {
+    let Some(budget) = LOCAL_STDIO_PROCESS_BUDGET.as_ref() else {
+        return Ok(None);
+    };
+    Arc::clone(budget)
+        .try_acquire_owned()
+        .map(Some)
+        .map_err(|_| {
+            io::Error::other(
+                "local MCP stdio process budget exhausted; refusing to consume reserved file-descriptor headroom",
+            )
+        })
+}
+
 #[cfg(unix)]
 struct LocalProcessTerminator {
     process_group_id: u32,
@@ -238,6 +300,8 @@ struct StdioServerProcessHandleInner {
     program_name: String,
     kind: StdioServerProcessKind,
     terminated: AtomicBool,
+    #[cfg(unix)]
+    _local_stdio_budget_permit: Option<OwnedSemaphorePermit>,
 }
 
 enum StdioServerProcessKind {
@@ -256,6 +320,8 @@ impl LocalStdioServerLauncher {
         command: StdioServerCommand,
         fallback_cwd: PathBuf,
     ) -> io::Result<StdioServerTransport> {
+        #[cfg(unix)]
+        let local_stdio_budget_permit = acquire_local_stdio_budget_permit()?;
         let StdioServerCommand {
             program,
             args,
@@ -308,6 +374,8 @@ impl LocalStdioServerLauncher {
         let process = StdioServerProcessHandle::local(
             program_name.clone(),
             process_id.map(LocalProcessTerminator::new),
+            #[cfg(unix)]
+            local_stdio_budget_permit,
         );
 
         if let Some(stderr) = stderr {
@@ -392,12 +460,18 @@ impl LocalProcessTerminator {
 }
 
 impl StdioServerProcessHandle {
-    fn local(program_name: String, terminator: Option<LocalProcessTerminator>) -> Self {
+    fn local(
+        program_name: String,
+        terminator: Option<LocalProcessTerminator>,
+        #[cfg(unix)] local_stdio_budget_permit: Option<OwnedSemaphorePermit>,
+    ) -> Self {
         Self {
             inner: Arc::new(StdioServerProcessHandleInner {
                 program_name,
                 kind: StdioServerProcessKind::Local(terminator),
                 terminated: AtomicBool::new(false),
+                #[cfg(unix)]
+                _local_stdio_budget_permit: local_stdio_budget_permit,
             }),
         }
     }
@@ -408,6 +482,8 @@ impl StdioServerProcessHandle {
                 program_name,
                 kind: StdioServerProcessKind::Executor(process),
                 terminated: AtomicBool::new(false),
+                #[cfg(unix)]
+                _local_stdio_budget_permit: None,
             }),
         }
     }
@@ -630,6 +706,20 @@ mod tests {
     use codex_protocol::config_types::EnvironmentVariablePattern;
     use codex_protocol::config_types::ShellEnvironmentPolicy;
     use codex_protocol::shell_environment;
+
+    #[cfg(unix)]
+    #[test]
+    fn local_stdio_budget_preserves_process_fd_headroom() {
+        assert_eq!(local_stdio_server_capacity_for_limit(64), 0);
+        assert_eq!(
+            local_stdio_server_capacity_for_limit(256),
+            160 / LOCAL_STDIO_FDS_PER_SERVER
+        );
+        assert_eq!(
+            local_stdio_server_capacity_for_limit(1024),
+            768 / LOCAL_STDIO_FDS_PER_SERVER
+        );
+    }
 
     #[test]
     fn remote_env_policy_uses_core_env_without_remote_source_vars() {
