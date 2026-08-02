@@ -14,6 +14,12 @@ fn cloud_config_bundle_load_error(err: &std::io::Error) -> Option<&CloudConfigBu
 }
 
 pub(super) fn config_load_error(err: &std::io::Error) -> JSONRPCErrorError {
+    if is_file_descriptor_exhaustion(err) {
+        return resource_exhausted(format!(
+            "resource exhausted while loading configuration (file descriptors): {err}"
+        ));
+    }
+
     let data = cloud_config_bundle_load_error(err).map(|cloud_error| {
         let mut data = serde_json::json!({
             "reason": "cloudConfigBundle",
