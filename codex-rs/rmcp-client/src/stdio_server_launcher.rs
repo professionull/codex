@@ -240,8 +240,8 @@ const LOCAL_STDIO_FDS_PER_SERVER: usize = 4;
 const LOCAL_STDIO_FDS_PER_SERVER: usize = 3;
 
 #[cfg(unix)]
-static LOCAL_STDIO_PROCESS_BUDGET: LazyLock<Result<Option<Arc<Semaphore>>, String>> =
-    LazyLock::new(|| {
+static LOCAL_STDIO_PROCESS_BUDGET: LazyLock<Result<Option<Arc<Semaphore>>, String>> = LazyLock::new(
+    || {
         local_stdio_server_capacity()
             .map(|capacity| capacity.map(|capacity| Arc::new(Semaphore::new(capacity))))
             .map_err(|error| {
@@ -249,7 +249,8 @@ static LOCAL_STDIO_PROCESS_BUDGET: LazyLock<Result<Option<Arc<Semaphore>>, Strin
                     "local MCP stdio process budget exhausted; unable to read the process file-descriptor limit: {error}"
                 )
             })
-});
+    },
+);
 
 // Serialize the live descriptor count with local MCP process creation. The semaphore bounds
 // resident cohorts, while this gate prevents concurrent launches from admitting against the
