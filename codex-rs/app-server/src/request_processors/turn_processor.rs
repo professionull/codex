@@ -481,6 +481,14 @@ impl TurnRequestProcessor {
         app_server_client_version: Option<String>,
         supports_openai_form_elicitation: bool,
     ) -> Result<TurnStartResponse, JSONRPCErrorError> {
+        let parsed_thread_id = ThreadId::from_string(&params.thread_id)
+            .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
+        let _thread_input_admission = super::thread_lifecycle::acquire_thread_input_admission(
+            &self.thread_list_state_permit,
+            &self.pending_thread_unloads,
+            parsed_thread_id,
+        )
+        .await?;
         let (thread_id, thread) =
             self.load_thread(&params.thread_id)
                 .await
@@ -575,12 +583,13 @@ impl TurnRequestProcessor {
             thread_settings,
         };
         let turn_id = thread
-            .submit_user_input_with_client_user_message_id(
+            .submit_user_input_and_wait_for_admission_with_submission_id(
                 turn_op,
                 self.request_trace_context(&request_id).await,
                 client_user_message_id,
             )
             .await
+            .map(|(submission_id, _)| submission_id)
             .map_err(|err| {
                 let error = internal_error(format!("failed to start turn: {err}"));
                 self.track_error_response(&request_id, &error, /*error_type*/ None);

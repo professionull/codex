@@ -10240,6 +10240,28 @@ async fn thread_idle_lifecycle_waits_for_trigger_turn_mailbox_work() {
 }
 
 #[tokio::test]
+async fn unload_eligibility_observes_pending_mailbox_input() {
+    let (session, _turn_context) = make_session_and_context().await;
+    assert!(!session.has_active_turn_or_pending_mailbox_input().await);
+
+    session
+        .input_queue
+        .enqueue_mailbox_communication(
+            InterAgentCommunication::new(
+                AgentPath::root(),
+                AgentPath::root(),
+                Vec::new(),
+                "pending queue-only mail".to_string(),
+                /*trigger_turn*/ false,
+            ),
+            /*parent_turn_id*/ None,
+        )
+        .await;
+
+    assert!(session.has_active_turn_or_pending_mailbox_input().await);
+}
+
+#[tokio::test]
 async fn try_start_turn_if_idle_rejects_active_turn_without_injecting() {
     let (sess, tc, _rx) = make_session_and_context_with_rx().await;
     sess.spawn_task(
