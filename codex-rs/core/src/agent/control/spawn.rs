@@ -251,11 +251,25 @@ impl AgentControl {
         &self,
         config: Config,
         thread_id: ThreadId,
-    ) -> CodexResult<super::residency::V2AgentActivation> {
+    ) -> CodexResult<super::residency::V2AgentTransitionGuard> {
         let activation = self.v2_residency.activate(thread_id).await;
         self.ensure_v2_agent_loaded_during_activation(config, thread_id)
             .await?;
         Ok(activation)
+    }
+
+    pub(crate) async fn acquire_v2_agent_transition_custody(
+        &self,
+        thread_id: ThreadId,
+    ) -> super::residency::V2AgentTransitionGuard {
+        self.v2_residency.activate(thread_id).await
+    }
+
+    pub(crate) async fn acquire_v2_agent_subtree_transition_custody(
+        &self,
+        thread_ids: Vec<ThreadId>,
+    ) -> super::residency::V2AgentSubtreeTransitionGuard {
+        self.v2_residency.activate_subtree(thread_ids).await
     }
 
     async fn ensure_v2_agent_loaded_during_activation(
@@ -567,7 +581,6 @@ impl AgentControl {
                 new_thread.thread_id,
                 notification_source,
                 child_reference,
-                agent_metadata.agent_path.clone(),
             );
         }
 
@@ -1009,7 +1022,6 @@ impl AgentControl {
                 resumed_thread.thread_id,
                 Some(notification_source.clone()),
                 child_reference,
-                agent_metadata.agent_path.clone(),
             );
         }
         self.persist_thread_spawn_edge_for_source(

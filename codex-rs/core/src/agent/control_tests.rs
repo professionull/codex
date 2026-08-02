@@ -364,7 +364,7 @@ async fn assert_thread_not_loaded(manager: &ThreadManager, thread_id: ThreadId) 
 async fn send_input_errors_when_manager_dropped() {
     let control = AgentControl::default();
     let err = control
-        .send_input(
+        .send_legacy_input(
             ThreadId::new(),
             vec![UserInput::Text {
                 text: "hello".to_string(),
@@ -479,7 +479,7 @@ async fn send_input_errors_when_thread_missing() {
     let thread_id = ThreadId::new();
     let err = harness
         .control
-        .send_input(
+        .send_legacy_input(
             thread_id,
             vec![UserInput::Text {
                 text: "hello".to_string(),
@@ -552,7 +552,7 @@ async fn send_input_submits_user_message() {
 
     let submission_id = harness
         .control
-        .send_input(
+        .send_legacy_input(
             thread_id,
             vec![UserInput::Text {
                 text: "hello from tests".to_string(),
@@ -595,11 +595,16 @@ async fn send_inter_agent_communication_without_turn_queues_message_without_trig
         "hello from tests".to_string(),
         /*trigger_turn*/ false,
     );
+    let transition = harness
+        .control
+        .acquire_v2_agent_transition_custody(thread_id)
+        .await;
 
     let submission_id = harness
         .control
         .send_inter_agent_communication(
             thread_id,
+            &transition,
             communication.clone(),
             AgentCommunicationContext::new(AgentCommunicationKind::Message, ThreadId::new()),
             /*parent_turn_id*/ None,
@@ -715,7 +720,6 @@ async fn ensure_v2_agent_loaded_reloads_registered_unloaded_agent() {
         .activate_v2_agent(harness.config.clone(), spawned_agent.thread_id)
         .await
         .expect("known v2 agent should reload");
-    drop(activation);
     let _ = harness
         .manager
         .get_thread(spawned_agent.thread_id)
@@ -733,6 +737,7 @@ async fn ensure_v2_agent_loaded_reloads_registered_unloaded_agent() {
         .control
         .send_inter_agent_communication(
             spawned_agent.thread_id,
+            &activation,
             communication.clone(),
             AgentCommunicationContext::new(AgentCommunicationKind::Message, ThreadId::new()),
             /*parent_turn_id*/ None,
@@ -846,6 +851,7 @@ async fn eviction_first_then_activation_reloads_history_and_delivers() {
         .control
         .send_inter_agent_communication(
             spawned_agent.thread_id,
+            &activation,
             communication.clone(),
             AgentCommunicationContext::new(AgentCommunicationKind::Message, ThreadId::new()),
             /*parent_turn_id*/ None,
@@ -2926,106 +2932,152 @@ async fn multi_agent_v2_completion_ignores_dead_direct_parent() {
     assert!(!has_subagent_notification(&root_history_items));
 }
 
-#[tokio::test]
-async fn multi_agent_v2_completion_queues_message_for_direct_parent() {
-    let harness = AgentControlHarness::new().await;
-    let (_root_thread_id, root_thread) = harness.start_thread().await;
-    let (worker_thread_id, _worker_thread) = harness.start_thread().await;
-    let mut tester_config = harness.config.clone();
-    let _ = tester_config.features.enable(Feature::MultiAgentV2);
-    let tester_thread_id = harness
-        .manager
-        .start_thread(StartThreadOptions::new(tester_config.clone()))
-        .await
-        .expect("tester thread should start")
-        .thread_id;
-    let tester_thread = harness
-        .manager
-        .get_thread(tester_thread_id)
-        .await
-        .expect("tester thread should exist");
-    let worker_path = AgentPath::root().join("worker_a").expect("worker path");
-    let tester_path = worker_path.join("tester").expect("tester path");
-    harness.control.maybe_start_completion_watcher(
-        tester_thread_id,
-        Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-            parent_thread_id: worker_thread_id,
-            depth: 2,
-            agent_path: Some(tester_path.clone()),
-            agent_nickname: None,
-            agent_role: Some("explorer".to_string()),
-        })),
-        tester_path.to_string(),
-        Some(tester_path.clone()),
-    );
-    let tester_turn = tester_thread.session.new_default_turn().await;
-    tester_thread
-        .session
-        .send_event(
-            tester_turn.as_ref(),
-            EventMsg::TurnComplete(TurnCompleteEvent {
-                turn_id: tester_turn.sub_id.clone(),
-                started_at: None,
-                last_agent_message: Some("done".to_string()),
-                error: None,
-                completed_at: None,
-                duration_ms: None,
-                time_to_first_token_ms: None,
-            }),
-        )
-        .await;
+#[test]
+#[allow(clippy::await_holding_invalid_type)]
+fn multi_agent_v2_completion_holds_parent_custody_until_mailbox_admission() {
+    let handle = std::thread::Builder::new()
+        .name("multi_agent_v2_completion_holds_parent_custody_until_mailbox_admission".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build test runtime");
+            runtime.block_on(Box::pin(async {
+                let (home, mut config) = test_config().await;
+                let _ = config.features.enable(Feature::MultiAgentV2);
+                let harness = AgentControlHarness::new_with_config(home, config.clone()).await;
+                let root = harness
+                    .manager
+                    .start_thread(StartThreadOptions::new(config.clone()))
+                    .await
+                    .expect("root thread should start");
+                let root_thread_id = root.thread_id;
+                let root_thread = root.thread;
+                let child_path = AgentPath::root().join("worker").expect("child path");
+                let child_thread_id = harness
+                    .control
+                    .spawn_agent(
+                        config,
+                        text_input("child task"),
+                        Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                            parent_thread_id: root_thread_id,
+                            depth: 1,
+                            agent_path: Some(child_path.clone()),
+                            agent_nickname: None,
+                            agent_role: Some("explorer".to_string()),
+                        })),
+                    )
+                    .await
+                    .expect("child should spawn");
+                let child_thread = harness
+                    .manager
+                    .get_thread(child_thread_id)
+                    .await
+                    .expect("child thread should exist");
 
-    let expected_message = crate::session_prefix::format_inter_agent_completion_message(
-        worker_path.clone(),
-        tester_path.clone(),
-        &AgentStatus::Completed(Some("done".to_string())),
-    )
-    .expect("completed status should render");
-    let expected = (
-        worker_thread_id,
-        Op::InterAgentCommunication {
-            communication: InterAgentCommunication::new(
-                tester_path.clone(),
-                worker_path.clone(),
-                Vec::new(),
-                expected_message.clone(),
-                /*trigger_turn*/ false,
-            ),
-        },
-    );
+                let mailbox_admission = root_thread
+                    .session
+                    .input_queue
+                    .hold_mailbox_admission_for_test()
+                    .await;
+                let child_turn = child_thread.session.new_default_turn().await;
+                let child_session = Arc::clone(&child_thread.session);
+                let completion = tokio::spawn(async move {
+                    child_session
+                        .send_event(
+                            child_turn.as_ref(),
+                            EventMsg::TurnComplete(TurnCompleteEvent {
+                                turn_id: child_turn.sub_id.clone(),
+                                started_at: None,
+                                last_agent_message: Some("child complete".to_string()),
+                                error: None,
+                                completed_at: None,
+                                duration_ms: None,
+                                time_to_first_token_ms: None,
+                            }),
+                        )
+                        .await;
+                });
 
-    timeout(Duration::from_secs(5), async {
-        loop {
-            let captured = harness
-                .manager
-                .captured_ops()
-                .into_iter()
-                .find(|entry| *entry == expected);
-            if captured == Some(expected.clone()) {
-                break;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("completion watcher should queue a direct-parent message");
+                timeout(Duration::from_secs(5), async {
+                    loop {
+                        if child_thread.agent_status().await
+                            == AgentStatus::Completed(Some("child complete".to_string()))
+                        {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("terminal status should publish before parent mailbox admission");
+                assert!(
+                    root_thread
+                        .session
+                        .pending_inter_agent_communication_admissions
+                        .has_pending()
+                );
 
-    let root_history_items = root_thread
-        .session
-        .clone_history()
-        .await
-        .raw_items()
-        .to_vec();
-    assert!(!history_contains_assistant_inter_agent_communication(
-        &root_history_items,
-        &InterAgentCommunication::new(
-            tester_path,
-            AgentPath::root(),
-            Vec::new(),
-            expected_message,
-            /*trigger_turn*/ false,
-        )
-    ));
+                let control = harness.control.clone();
+                let mut eviction_custody = tokio::spawn(async move {
+                    control
+                        .acquire_v2_agent_subtree_transition_custody(vec![root_thread_id])
+                        .await
+                });
+                assert!(
+                    timeout(Duration::from_millis(100), &mut eviction_custody)
+                        .await
+                        .is_err(),
+                    "eviction must not cross terminal-message admission custody"
+                );
+
+                drop(mailbox_admission);
+                timeout(Duration::from_secs(5), completion)
+                    .await
+                    .expect("terminal completion should finish after mailbox admission")
+                    .expect("completion task should not panic");
+                let _eviction_custody = timeout(Duration::from_secs(5), eviction_custody)
+                    .await
+                    .expect("eviction custody should proceed after admission")
+                    .expect("custody task should not panic");
+                assert!(
+                    root_thread
+                        .session
+                        .input_queue
+                        .has_pending_mailbox_items()
+                        .await
+                );
+                assert!(
+                    !root_thread
+                        .session
+                        .pending_inter_agent_communication_admissions
+                        .has_pending()
+                );
+
+                let expected_message =
+                    crate::session_prefix::format_inter_agent_completion_message(
+                        AgentPath::root(),
+                        child_path.clone(),
+                        &AgentStatus::Completed(Some("child complete".to_string())),
+                    )
+                    .expect("completed status should render");
+                assert!(harness.manager.captured_ops().contains(&(
+                    root_thread_id,
+                    Op::InterAgentCommunication {
+                        communication: InterAgentCommunication::new(
+                            child_path,
+                            AgentPath::root(),
+                            Vec::new(),
+                            expected_message,
+                            /*trigger_turn*/ false,
+                        ),
+                    },
+                )));
+            }));
+        })
+        .expect("spawn test thread");
+    handle.join().expect("test thread should not panic");
 }
 
 #[tokio::test]
@@ -3044,7 +3096,6 @@ async fn completion_watcher_notifies_parent_when_child_is_missing() {
             agent_role: Some("explorer".to_string()),
         })),
         child_thread_id.to_string(),
-        /*child_agent_path*/ None,
     );
 
     assert_eq!(wait_for_subagent_notification(&parent_thread).await, true);

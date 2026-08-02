@@ -32,6 +32,8 @@ use crate::outgoing_message::OutgoingMessageSender;
 use crate::outgoing_message::ThreadScopedOutgoingMessageSender;
 use crate::thread_state::ThreadListenerCommand;
 use crate::thread_state::ThreadStateManager;
+#[cfg(test)]
+use crate::thread_state::ThreadSubscriptionProvenance;
 
 pub(crate) struct ThreadExtensionDependencies {
     pub(crate) event_sink: Arc<dyn ExtensionEventSink>,
@@ -391,6 +393,7 @@ mod tests {
                 thread_id,
                 subscribed_connection,
                 /*experimental_raw_events*/ false,
+                ThreadSubscriptionProvenance::Explicit,
             )
             .await
             .expect("connection should be subscribed");
@@ -457,6 +460,7 @@ mod tests {
                 thread_id,
                 subscribed_connection,
                 /*experimental_raw_events*/ false,
+                ThreadSubscriptionProvenance::Explicit,
             )
             .await
             .expect("connection should be subscribed");
@@ -507,6 +511,7 @@ mod tests {
                 thread_id,
                 subscribed_connection,
                 /*experimental_raw_events*/ false,
+                ThreadSubscriptionProvenance::Explicit,
             )
             .await
             .expect("connection should be subscribed");

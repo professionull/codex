@@ -37,7 +37,7 @@ pub(crate) struct InputQueue {
     mailbox_pending_mails: Mutex<VecDeque<PendingMailboxCommunication>>,
 }
 
-struct PendingMailboxCommunication {
+pub(crate) struct PendingMailboxCommunication {
     communication: InterAgentCommunication,
     parent_turn_id: Option<String>,
 }
@@ -91,6 +91,13 @@ impl InputQueue {
 
     pub(crate) async fn has_pending_mailbox_items(&self) -> bool {
         !self.mailbox_pending_mails.lock().await.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn hold_mailbox_admission_for_test(
+        &self,
+    ) -> tokio::sync::MutexGuard<'_, VecDeque<PendingMailboxCommunication>> {
+        self.mailbox_pending_mails.lock().await
     }
 
     pub(crate) async fn has_trigger_turn_mailbox_items(&self) -> bool {

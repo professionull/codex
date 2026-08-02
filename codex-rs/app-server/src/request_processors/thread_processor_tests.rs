@@ -1284,7 +1284,10 @@ mod thread_processor_behavior_tests {
             .await;
         manager
             .try_ensure_connection_subscribed(
-                thread_id, connection, /*experimental_raw_events*/ false,
+                thread_id,
+                connection,
+                /*experimental_raw_events*/ false,
+                ThreadSubscriptionProvenance::Explicit,
             )
             .await
             .expect("connection should be live");
@@ -1336,6 +1339,7 @@ mod thread_processor_behavior_tests {
                 thread_id,
                 connection_a,
                 /*experimental_raw_events*/ false,
+                ThreadSubscriptionProvenance::Explicit,
             )
             .await
             .expect("connection_a should be live");
@@ -1344,6 +1348,7 @@ mod thread_processor_behavior_tests {
                 thread_id,
                 connection_b,
                 /*experimental_raw_events*/ false,
+                ThreadSubscriptionProvenance::Explicit,
             )
             .await
             .expect("connection_b should be live");
@@ -1385,6 +1390,7 @@ mod thread_processor_behavior_tests {
                 thread_id,
                 connection_a,
                 /*experimental_raw_events*/ false,
+                ThreadSubscriptionProvenance::Explicit,
             )
             .await
             .expect("connection_a should be live");
@@ -1458,7 +1464,10 @@ mod thread_processor_behavior_tests {
         assert!(
             manager
                 .try_ensure_connection_subscribed(
-                    thread_id, connection, /*experimental_raw_events*/ false
+                    thread_id,
+                    connection,
+                    /*experimental_raw_events*/ false,
+                    ThreadSubscriptionProvenance::Explicit,
                 )
                 .await
                 .is_none()

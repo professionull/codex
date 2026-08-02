@@ -136,6 +136,36 @@ async fn activation_custody_is_scoped_per_thread() {
 }
 
 #[tokio::test]
+async fn subtree_custody_never_waits_while_holding_another_thread() {
+    let residency = Arc::new(V2Residency::default());
+    let mut thread_ids = [ThreadId::new(), ThreadId::new()];
+    thread_ids.sort_by_key(ToString::to_string);
+    let [first_thread_id, busy_thread_id] = thread_ids;
+    let busy = residency.activate(busy_thread_id).await;
+    let subtree_residency = Arc::clone(&residency);
+    let subtree = tokio::spawn(async move {
+        subtree_residency
+            .activate_subtree(vec![first_thread_id, busy_thread_id])
+            .await
+    });
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+
+    let first = timeout(Duration::from_secs(1), residency.activate(first_thread_id))
+        .await
+        .expect("subtree acquisition must release earlier guards before waiting");
+    drop(first);
+    drop(busy);
+    drop(
+        timeout(Duration::from_secs(1), subtree)
+            .await
+            .expect("subtree custody should finish after the busy thread releases")
+            .expect("subtree custody task should not panic"),
+    );
+}
+
+#[tokio::test]
 async fn residency_slot_reservation_eagerly_unloads_all_terminal_v2_agents_below_capacity() {
     let mut config = test_config().await;
     let _ = config.features.enable(Feature::MultiAgentV2);

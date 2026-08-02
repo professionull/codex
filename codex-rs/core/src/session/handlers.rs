@@ -294,6 +294,10 @@ pub async fn inter_agent_communication(
     sess.input_queue
         .enqueue_mailbox_communication(communication, parent_turn_id.filter(|_| trigger_turn))
         .await;
+    // Admission completes only after the mailbox is visible to unload checks.
+    // The sender retains transition custody until this acknowledgement arrives.
+    sess.pending_inter_agent_communication_admissions
+        .complete(&sub_id);
     crate::agent_communication::emit_agent_communication_receive(&sub_id);
     if trigger_turn || sess.has_outstanding_durable_sleep() {
         sess.maybe_start_turn_for_pending_work_with_sub_id(sub_id)

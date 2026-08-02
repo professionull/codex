@@ -5,14 +5,12 @@ use crate::agent::role::DEFAULT_ROLE_NAME;
 use crate::agent::role::resolve_role_config;
 use crate::agent::status::is_final;
 use crate::agent_communication::AgentCommunicationContext;
-use crate::agent_communication::AgentCommunicationKind;
 use crate::codex_thread::ThreadConfigSnapshot;
 use crate::config::Config;
 use crate::config::RolloutBudgetConfig;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::rollout_budget::RolloutBudget;
 use crate::session::emit_subagent_session_started;
-use crate::session_prefix::format_inter_agent_completion_message;
 use crate::session_prefix::format_subagent_context_line;
 use crate::session_prefix::format_subagent_notification_message;
 use crate::thread_manager::ResumeThreadWithHistoryOptions;
@@ -57,6 +55,8 @@ use self::residency::V2Residency;
 mod execution;
 mod legacy;
 mod residency;
+pub use residency::V2AgentSubtreeTransitionGuard;
+pub use residency::V2AgentTransitionGuard;
 mod spawn;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,12 +140,37 @@ impl AgentControl {
     }
 
     /// Send rich user input items to an existing agent thread.
-    pub(crate) async fn send_input(
+    pub(crate) async fn send_legacy_input(
         &self,
         agent_id: ThreadId,
         input: Vec<UserInput>,
         parent_turn_id: Option<String>,
     ) -> CodexResult<String> {
+        if self.state.agent_metadata_for_thread(agent_id).is_some() {
+            return Err(CodexErr::Fatal(format!(
+                "V2 agent input for {agent_id} requires transition custody"
+            )));
+        }
+        let state = self.upgrade()?;
+        self.ensure_execution_capacity_for_turn_start(agent_id, /*starts_turn*/ true)
+            .await?;
+        self.send_input_after_capacity_check(agent_id, &state, input, parent_turn_id)
+            .await
+    }
+
+    pub(crate) async fn send_v2_input(
+        &self,
+        agent_id: ThreadId,
+        transition: &residency::V2AgentTransitionGuard,
+        input: Vec<UserInput>,
+        parent_turn_id: Option<String>,
+    ) -> CodexResult<String> {
+        if transition.thread_id() != agent_id {
+            return Err(CodexErr::Fatal(format!(
+                "V2 transition custody for {} cannot admit work for {agent_id}",
+                transition.thread_id()
+            )));
+        }
         let state = self.upgrade()?;
         self.ensure_execution_capacity_for_turn_start(agent_id, /*starts_turn*/ true)
             .await?;
@@ -171,10 +196,17 @@ impl AgentControl {
     pub(crate) async fn send_inter_agent_communication(
         &self,
         agent_id: ThreadId,
+        transition: &residency::V2AgentTransitionGuard,
         communication: InterAgentCommunication,
         agent_communication_context: AgentCommunicationContext,
         parent_turn_id: Option<String>,
     ) -> CodexResult<String> {
+        if transition.thread_id() != agent_id {
+            return Err(CodexErr::Fatal(format!(
+                "V2 transition custody for {} cannot admit work for {agent_id}",
+                transition.thread_id()
+            )));
+        }
         let state = self.upgrade()?;
         self.ensure_execution_capacity_for_turn_start(agent_id, communication.trigger_turn)
             .await?;
@@ -217,14 +249,20 @@ impl AgentControl {
         let communication_for_log =
             crate::agent_communication::logging_enabled().then(|| communication.clone());
         let parent_turn_id = parent_turn_id.filter(|_| communication.trigger_turn);
+        let thread = state.get_thread(agent_id).await?;
+        state.record_op_for_test(
+            agent_id,
+            &Op::InterAgentCommunication {
+                communication: communication.clone(),
+            },
+        );
         let result = self
             .handle_thread_request_result(
                 agent_id,
                 state,
-                state
-                    .send_op(
-                        agent_id,
-                        Op::InterAgentCommunication { communication },
+                thread
+                    .submit_inter_agent_communication_and_wait_for_admission(
+                        communication,
                         parent_turn_id,
                     )
                     .await,
@@ -461,7 +499,6 @@ impl AgentControl {
         child_thread_id: ThreadId,
         session_source: Option<SessionSource>,
         child_reference: String,
-        child_agent_path: Option<AgentPath>,
     ) {
         let Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
             parent_thread_id, ..
@@ -492,50 +529,6 @@ impl AgentControl {
             let Ok(state) = control.upgrade() else {
                 return;
             };
-            let child_thread = state.get_thread(child_thread_id).await.ok();
-            let child_uses_multi_agent_v2 = match child_thread.as_ref() {
-                Some(child_thread) => {
-                    child_thread.multi_agent_version() == Some(MultiAgentVersion::V2)
-                }
-                None => true,
-            };
-            if child_agent_path.is_some() && child_uses_multi_agent_v2 {
-                let Some(child_agent_path) = child_agent_path.clone() else {
-                    return;
-                };
-                let Some(parent_agent_path) = child_agent_path
-                    .as_str()
-                    .rsplit_once('/')
-                    .and_then(|(parent, _)| AgentPath::try_from(parent).ok())
-                else {
-                    return;
-                };
-                let Some(message) = format_inter_agent_completion_message(
-                    parent_agent_path.clone(),
-                    child_agent_path.clone(),
-                    &status,
-                ) else {
-                    return;
-                };
-                let communication = InterAgentCommunication::new(
-                    child_agent_path,
-                    parent_agent_path,
-                    Vec::new(),
-                    message,
-                    /*trigger_turn*/ false,
-                );
-                let context =
-                    AgentCommunicationContext::new(AgentCommunicationKind::Result, child_thread_id);
-                let _ = control
-                    .send_inter_agent_communication(
-                        parent_thread_id,
-                        communication,
-                        context,
-                        /*parent_turn_id*/ None,
-                    )
-                    .await;
-                return;
-            }
             let message = format_subagent_notification_message(child_reference.as_str(), &status);
             let Ok(parent_thread) = state.get_thread(parent_thread_id).await else {
                 return;

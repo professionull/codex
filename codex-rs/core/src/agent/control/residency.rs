@@ -37,8 +37,28 @@ struct V2ResidencyState {
 /// Callers that will submit work keep this guard from before the load check until the submission
 /// has entered the thread's queue. Eviction uses the same guard for its final unloadability check,
 /// shutdown, and removal.
-pub(crate) struct V2AgentActivation {
+/// Exclusive custody of one V2 agent runtime transition.
+///
+/// Work delivery and runtime eviction hold the same guard from the final
+/// loaded-state check through queue admission or shutdown, respectively.
+pub struct V2AgentTransitionGuard {
+    thread_id: ThreadId,
     _guard: OwnedMutexGuard<()>,
+}
+
+/// Exclusive transition custody for a fixed set of V2 agent thread IDs.
+///
+/// Acquisition never waits for one thread while retaining another thread's
+/// guard, which keeps this safe against residency eviction's nested target and
+/// candidate transitions.
+pub struct V2AgentSubtreeTransitionGuard {
+    _guards: Vec<OwnedMutexGuard<()>>,
+}
+
+impl V2AgentTransitionGuard {
+    pub(super) fn thread_id(&self) -> ThreadId {
+        self.thread_id
+    }
 }
 
 pub(super) struct V2ResidencySlot {
@@ -212,8 +232,49 @@ impl V2Residency {
         false
     }
 
-    pub(super) async fn activate(&self, thread_id: ThreadId) -> V2AgentActivation {
-        let gate = {
+    pub(super) async fn activate(&self, thread_id: ThreadId) -> V2AgentTransitionGuard {
+        let gate = self.transition_gate(thread_id);
+        V2AgentTransitionGuard {
+            thread_id,
+            _guard: gate.lock_owned().await,
+        }
+    }
+
+    pub(super) async fn activate_subtree(
+        &self,
+        mut thread_ids: Vec<ThreadId>,
+    ) -> V2AgentSubtreeTransitionGuard {
+        thread_ids.sort_by_key(ToString::to_string);
+        thread_ids.dedup();
+        let gates = thread_ids
+            .into_iter()
+            .map(|thread_id| self.transition_gate(thread_id))
+            .collect::<Vec<_>>();
+
+        loop {
+            let mut guards = Vec::with_capacity(gates.len());
+            let mut busy_gate = None;
+            for gate in &gates {
+                match Arc::clone(gate).try_lock_owned() {
+                    Ok(guard) => guards.push(guard),
+                    Err(_) => {
+                        busy_gate = Some(Arc::clone(gate));
+                        break;
+                    }
+                }
+            }
+            if let Some(busy_gate) = busy_gate {
+                drop(guards);
+                drop(busy_gate.lock_owned().await);
+                tokio::task::yield_now().await;
+                continue;
+            }
+            return V2AgentSubtreeTransitionGuard { _guards: guards };
+        }
+    }
+
+    fn transition_gate(&self, thread_id: ThreadId) -> Arc<AsyncMutex<()>> {
+        {
             let mut state = self
                 .state
                 .lock()
@@ -235,9 +296,6 @@ impl V2Residency {
                     gate
                 }
             }
-        };
-        V2AgentActivation {
-            _guard: gate.lock_owned().await,
         }
     }
 

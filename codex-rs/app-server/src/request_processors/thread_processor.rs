@@ -383,7 +383,7 @@ pub(crate) struct ThreadRequestProcessor {
     pub(super) config: Arc<Config>,
     pub(super) config_manager: ConfigManager,
     pub(super) thread_store: Arc<dyn ThreadStore>,
-    pub(super) pending_thread_unloads: Arc<Mutex<HashSet<ThreadId>>>,
+    pub(super) pending_thread_unloads: Arc<PendingThreadUnloads>,
     pub(super) thread_state_manager: ThreadStateManager,
     pub(super) thread_watch_manager: ThreadWatchManager,
     pub(super) thread_list_state_permit: Arc<Semaphore>,
@@ -416,7 +416,7 @@ impl ThreadRequestProcessor {
         config: Arc<Config>,
         config_manager: ConfigManager,
         thread_store: Arc<dyn ThreadStore>,
-        pending_thread_unloads: Arc<Mutex<HashSet<ThreadId>>>,
+        pending_thread_unloads: Arc<PendingThreadUnloads>,
         thread_state_manager: ThreadStateManager,
         thread_watch_manager: ThreadWatchManager,
         thread_list_state_permit: Arc<Semaphore>,
@@ -959,6 +959,7 @@ impl ThreadRequestProcessor {
             conversation_id,
             connection_id,
             raw_events_enabled,
+            ThreadSubscriptionProvenance::Explicit,
         )
         .await
     }
@@ -1352,6 +1353,7 @@ impl ThreadRequestProcessor {
                 thread_id,
                 request_id.connection_id,
                 experimental_raw_events,
+                ThreadSubscriptionProvenance::Explicit,
             )
             .instrument(tracing::info_span!(
                 "app_server.thread_start.attach_listener",
@@ -3035,8 +3037,14 @@ impl ThreadRequestProcessor {
 
         for connection_id in connection_ids {
             log_listener_attach_result(
-                self.ensure_conversation_listener(thread_id, connection_id, raw_events_enabled)
-                    .await,
+                super::thread_lifecycle::ensure_conversation_listener(
+                    self.listener_task_context(),
+                    thread_id,
+                    connection_id,
+                    raw_events_enabled,
+                    ThreadSubscriptionProvenance::InheritedAuto,
+                )
+                .await,
                 thread_id,
                 connection_id,
                 "thread",

@@ -2,6 +2,7 @@ use super::*;
 use crate::extensions::send_thread_warning;
 use codex_protocol::config_types::MultiAgentMode;
 use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::SubAgentSource;
 
 pub(super) const THREAD_UNLOADING_DELAY: Duration = Duration::from_secs(30 * 60);
 pub(super) const MAX_WARM_RETAINED_ROOT_THREADS: usize = 4;
@@ -11,7 +12,7 @@ pub(super) struct ListenerTaskContext {
     pub(super) thread_manager: Arc<ThreadManager>,
     pub(super) thread_state_manager: ThreadStateManager,
     pub(super) outgoing: Arc<OutgoingMessageSender>,
-    pub(super) pending_thread_unloads: Arc<Mutex<HashSet<ThreadId>>>,
+    pub(super) pending_thread_unloads: Arc<PendingThreadUnloads>,
     pub(super) thread_watch_manager: ThreadWatchManager,
     pub(super) thread_list_state_permit: Arc<Semaphore>,
     pub(super) fallback_model_provider: String,
@@ -25,6 +26,22 @@ struct UnloadingState {
     has_subscribers: (bool, Instant),
     thread_status_rx: watch::Receiver<ThreadStatus>,
     is_active: (bool, Instant),
+}
+
+#[derive(Clone, Copy)]
+enum PendingUnloadOwnership {
+    PerThread,
+    SubtreeGuard,
+}
+
+async fn clear_pending_thread_unload(
+    pending_thread_unloads: &PendingThreadUnloads,
+    thread_id: ThreadId,
+    ownership: PendingUnloadOwnership,
+) {
+    if matches!(ownership, PendingUnloadOwnership::PerThread) {
+        pending_thread_unloads.lock().await.remove(&thread_id);
+    }
 }
 
 impl UnloadingState {
@@ -136,7 +153,7 @@ pub(super) enum EnsureConversationListenerResult {
 
 pub(super) async fn acquire_thread_input_admission<'a>(
     thread_list_state_permit: &'a Semaphore,
-    pending_thread_unloads: &Mutex<HashSet<ThreadId>>,
+    pending_thread_unloads: &PendingThreadUnloads,
     thread_id: ThreadId,
 ) -> Result<SemaphorePermit<'a>, JSONRPCErrorError> {
     let permit = thread_list_state_permit.acquire().await.map_err(|err| {
@@ -159,6 +176,7 @@ pub(super) async fn ensure_conversation_listener(
     conversation_id: ThreadId,
     connection_id: ConnectionId,
     raw_events_enabled: bool,
+    subscription_provenance: ThreadSubscriptionProvenance,
 ) -> Result<EnsureConversationListenerResult, JSONRPCErrorError> {
     let conversation = match listener_task_context
         .thread_manager
@@ -173,7 +191,7 @@ pub(super) async fn ensure_conversation_listener(
         }
     };
     let thread_state = {
-        let pending_thread_unloads = listener_task_context.pending_thread_unloads.lock().await;
+        let mut pending_thread_unloads = listener_task_context.pending_thread_unloads.lock().await;
         if pending_thread_unloads.contains(&conversation_id) {
             return Err(invalid_request(format!(
                 "thread {conversation_id} is closing; retry after the thread is closed"
@@ -181,7 +199,12 @@ pub(super) async fn ensure_conversation_listener(
         }
         let Some(thread_state) = listener_task_context
             .thread_state_manager
-            .try_ensure_connection_subscribed(conversation_id, connection_id, raw_events_enabled)
+            .try_ensure_connection_subscribed(
+                conversation_id,
+                connection_id,
+                raw_events_enabled,
+                subscription_provenance,
+            )
             .await
         else {
             return Ok(EnsureConversationListenerResult::ConnectionClosed);
@@ -480,38 +503,179 @@ pub(super) async fn trim_warm_retained_root_threads(listener_task_context: &List
     warm_retained_root_threads.sort_by_key(|(thread_id, _)| thread_id.to_string());
     let mut completed_evictions = 0;
     for (thread_id, thread) in warm_retained_root_threads {
-        // This lock is the subscription/teardown gate used by
-        // `ensure_conversation_listener`. Recheck eligibility while holding it
-        // so a reconnect cannot race the pressure eviction.
-        let mut pending_thread_unloads = listener_task_context.pending_thread_unloads.lock().await;
-        if pending_thread_unloads.contains(&thread_id)
-            || !listener_task_context
-                .thread_state_manager
-                .subscribed_connection_ids(thread_id)
+        let Ok(subtree_thread_ids) = listener_task_context
+            .thread_manager
+            .list_agent_subtree_thread_ids(thread_id)
+            .await
+        else {
+            continue;
+        };
+        let loaded_thread_ids = listener_task_context
+            .thread_manager
+            .list_thread_ids()
+            .await
+            .into_iter()
+            .collect::<HashSet<_>>();
+        let mut initial_loaded_subtree_thread_ids = subtree_thread_ids
+            .iter()
+            .filter(|thread_id| loaded_thread_ids.contains(thread_id))
+            .copied()
+            .collect::<Vec<_>>();
+        initial_loaded_subtree_thread_ids.sort_by_key(ToString::to_string);
+        initial_loaded_subtree_thread_ids.dedup();
+        let subtree_transition_guard = thread
+            .acquire_v2_agent_subtree_transition_custody(initial_loaded_subtree_thread_ids.clone())
+            .await;
+
+        // Recompute the persisted ancestry intersected with currently loaded
+        // runtimes after custody. Skip this root unless custody covers the
+        // exact loaded subtree; the next pressure pass can reconsider it.
+        let Ok(confirmed_subtree_thread_ids) = listener_task_context
+            .thread_manager
+            .list_agent_subtree_thread_ids(thread_id)
+            .await
+        else {
+            continue;
+        };
+        let loaded_thread_ids = listener_task_context
+            .thread_manager
+            .list_thread_ids()
+            .await
+            .into_iter()
+            .collect::<HashSet<_>>();
+        let mut confirmed_loaded_subtree_thread_ids = confirmed_subtree_thread_ids
+            .iter()
+            .filter(|thread_id| loaded_thread_ids.contains(thread_id))
+            .copied()
+            .collect::<Vec<_>>();
+        confirmed_loaded_subtree_thread_ids.sort_by_key(ToString::to_string);
+        confirmed_loaded_subtree_thread_ids.dedup();
+        if confirmed_loaded_subtree_thread_ids != initial_loaded_subtree_thread_ids {
+            continue;
+        }
+        let mut loaded_subtree_threads = Vec::new();
+        for subtree_thread_id in &confirmed_loaded_subtree_thread_ids {
+            if let Ok(subtree_thread) = listener_task_context
+                .thread_manager
+                .get_thread(*subtree_thread_id)
                 .await
-                .is_empty()
-            || matches!(thread.agent_status().await, AgentStatus::Running)
-            || thread.has_active_turn_or_pending_mailbox_input().await
+            {
+                let depth = match subtree_thread.config_snapshot().await.session_source {
+                    SessionSource::SubAgent(SubAgentSource::ThreadSpawn { depth, .. }) => depth,
+                    _ => 0,
+                };
+                loaded_subtree_threads.push((*subtree_thread_id, subtree_thread, depth));
+            }
+        }
+        let mut resolved_loaded_subtree_thread_ids = loaded_subtree_threads
+            .iter()
+            .map(|(thread_id, _, _)| *thread_id)
+            .collect::<Vec<_>>();
+        resolved_loaded_subtree_thread_ids.sort_by_key(ToString::to_string);
+        if resolved_loaded_subtree_thread_ids != confirmed_loaded_subtree_thread_ids {
+            continue;
+        }
+        if !loaded_subtree_threads
+            .iter()
+            .any(|(subtree_thread_id, _, _)| *subtree_thread_id == thread_id)
         {
             continue;
         }
-        pending_thread_unloads.insert(thread_id);
+        loaded_subtree_threads.sort_by(|(left_id, _, left_depth), (right_id, _, right_depth)| {
+            right_depth
+                .cmp(left_depth)
+                .then_with(|| left_id.to_string().cmp(&right_id.to_string()))
+        });
+
+        // This is the listener/teardown gate. Eligibility and the complete
+        // loaded-subtree reservation are atomic; the RAII lease keeps those
+        // markers alive through child-first teardown without retaining
+        // the mutex across shutdown awaits.
+        let mut pending_thread_unloads = listener_task_context.pending_thread_unloads.lock().await;
+        let mut subtree_is_unloadable = !confirmed_loaded_subtree_thread_ids
+            .iter()
+            .any(|thread_id| pending_thread_unloads.contains(thread_id))
+            && listener_task_context
+                .thread_state_manager
+                .subscribed_connection_ids(thread_id)
+                .await
+                .is_empty();
+        for (subtree_thread_id, subtree_thread, _) in &loaded_subtree_threads {
+            // New descendants inherit listeners for event delivery. Only a
+            // direct client attachment is descendant residency custody; an
+            // inherited listener is released as part of terminal teardown.
+            if *subtree_thread_id != thread_id
+                && !listener_task_context
+                    .thread_state_manager
+                    .explicitly_subscribed_connection_ids(*subtree_thread_id)
+                    .await
+                    .is_empty()
+            {
+                subtree_is_unloadable = false;
+                break;
+            }
+            let status = subtree_thread.agent_status().await;
+            let status_is_unloadable = if *subtree_thread_id == thread_id {
+                !matches!(status, AgentStatus::Running)
+            } else {
+                matches!(
+                    status,
+                    AgentStatus::Completed(_)
+                        | AgentStatus::Errored(_)
+                        | AgentStatus::Interrupted
+                        | AgentStatus::Shutdown
+                )
+            };
+            if !status_is_unloadable
+                || subtree_thread
+                    .has_active_turn_or_pending_mailbox_input()
+                    .await
+            {
+                subtree_is_unloadable = false;
+                break;
+            }
+        }
+        if !subtree_is_unloadable {
+            continue;
+        }
+        let pending_subtree_unload =
+            pending_thread_unloads.reserve_subtree(&confirmed_loaded_subtree_thread_ids);
         drop(pending_thread_unloads);
 
         info!(
-            "loaded root-thread budget reached; unloading inactive unsubscribed thread {thread_id}"
+            subtree_size = loaded_subtree_threads.len(),
+            "loaded root-thread budget reached; unloading inactive unsubscribed subtree rooted at {thread_id}"
         );
-        if unload_thread_without_subscribers_and_wait(
-            Arc::clone(&listener_task_context.thread_manager),
-            Arc::clone(&listener_task_context.outgoing),
-            Arc::clone(&listener_task_context.pending_thread_unloads),
-            listener_task_context.thread_state_manager.clone(),
-            listener_task_context.thread_watch_manager.clone(),
-            thread_id,
-            thread,
-        )
-        .await
-        {
+        let mut subtree_unloaded = true;
+        for (subtree_thread_id, subtree_thread, _) in loaded_subtree_threads {
+            if !unload_thread_without_subscribers_and_wait(
+                Arc::clone(&listener_task_context.thread_manager),
+                Arc::clone(&listener_task_context.outgoing),
+                Arc::clone(&listener_task_context.pending_thread_unloads),
+                listener_task_context.thread_state_manager.clone(),
+                listener_task_context.thread_watch_manager.clone(),
+                subtree_thread_id,
+                subtree_thread,
+                PendingUnloadOwnership::SubtreeGuard,
+            )
+            .await
+            {
+                subtree_unloaded = false;
+                break;
+            }
+        }
+        let remaining_loaded_thread_ids = listener_task_context
+            .thread_manager
+            .list_thread_ids()
+            .await
+            .into_iter()
+            .collect::<HashSet<_>>();
+        let remaining_loaded_subtree_thread = confirmed_loaded_subtree_thread_ids
+            .iter()
+            .any(|thread_id| remaining_loaded_thread_ids.contains(thread_id));
+        drop(pending_subtree_unload);
+        drop(subtree_transition_guard);
+        if subtree_unloaded && !remaining_loaded_subtree_thread {
             completed_evictions += 1;
             if completed_evictions == required_evictions {
                 return;
@@ -523,7 +687,7 @@ pub(super) async fn trim_warm_retained_root_threads(listener_task_context: &List
 pub(super) async fn unload_thread_without_subscribers(
     thread_manager: Arc<ThreadManager>,
     outgoing: Arc<OutgoingMessageSender>,
-    pending_thread_unloads: Arc<Mutex<HashSet<ThreadId>>>,
+    pending_thread_unloads: Arc<PendingThreadUnloads>,
     thread_state_manager: ThreadStateManager,
     thread_watch_manager: ThreadWatchManager,
     thread_id: ThreadId,
@@ -540,19 +704,22 @@ pub(super) async fn unload_thread_without_subscribers(
             thread_watch_manager,
             thread_id,
             thread,
+            PendingUnloadOwnership::PerThread,
         )
         .await;
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn unload_thread_without_subscribers_and_wait(
     thread_manager: Arc<ThreadManager>,
     outgoing: Arc<OutgoingMessageSender>,
-    pending_thread_unloads: Arc<Mutex<HashSet<ThreadId>>>,
+    pending_thread_unloads: Arc<PendingThreadUnloads>,
     thread_state_manager: ThreadStateManager,
     thread_watch_manager: ThreadWatchManager,
     thread_id: ThreadId,
     thread: Arc<CodexThread>,
+    pending_unload_ownership: PendingUnloadOwnership,
 ) -> bool {
     // Any pending app-server -> client requests for this thread can no longer be
     // answered; cancel their callbacks before shutdown/unload.
@@ -568,7 +735,12 @@ async fn unload_thread_without_subscribers_and_wait(
                 thread_watch_manager
                     .remove_thread(&thread_id.to_string())
                     .await;
-                pending_thread_unloads.lock().await.remove(&thread_id);
+                clear_pending_thread_unload(
+                    pending_thread_unloads.as_ref(),
+                    thread_id,
+                    pending_unload_ownership,
+                )
+                .await;
                 return true;
             }
             thread_watch_manager
@@ -580,16 +752,31 @@ async fn unload_thread_without_subscribers_and_wait(
             outgoing
                 .send_server_notification(ServerNotification::ThreadClosed(notification))
                 .await;
-            pending_thread_unloads.lock().await.remove(&thread_id);
+            clear_pending_thread_unload(
+                pending_thread_unloads.as_ref(),
+                thread_id,
+                pending_unload_ownership,
+            )
+            .await;
             true
         }
         ThreadShutdownResult::SubmitFailed => {
-            pending_thread_unloads.lock().await.remove(&thread_id);
+            clear_pending_thread_unload(
+                pending_thread_unloads.as_ref(),
+                thread_id,
+                pending_unload_ownership,
+            )
+            .await;
             warn!("failed to submit Shutdown to thread {thread_id}");
             false
         }
         ThreadShutdownResult::TimedOut => {
-            pending_thread_unloads.lock().await.remove(&thread_id);
+            clear_pending_thread_unload(
+                pending_thread_unloads.as_ref(),
+                thread_id,
+                pending_unload_ownership,
+            )
+            .await;
             warn!("thread {thread_id} shutdown timed out; leaving thread loaded");
             false
         }
@@ -609,7 +796,7 @@ pub(super) async fn handle_thread_listener_command(
     thread_state: &Arc<Mutex<ThreadState>>,
     thread_watch_manager: &ThreadWatchManager,
     outgoing: &Arc<OutgoingMessageSender>,
-    pending_thread_unloads: &Arc<Mutex<HashSet<ThreadId>>>,
+    pending_thread_unloads: &Arc<PendingThreadUnloads>,
     listener_command: ThreadListenerCommand,
 ) {
     match listener_command {
@@ -682,7 +869,7 @@ pub(super) async fn handle_pending_thread_resume_request(
     thread_state: &Arc<Mutex<ThreadState>>,
     thread_watch_manager: &ThreadWatchManager,
     outgoing: &Arc<OutgoingMessageSender>,
-    pending_thread_unloads: &Arc<Mutex<HashSet<ThreadId>>>,
+    pending_thread_unloads: &Arc<PendingThreadUnloads>,
     mut pending: crate::thread_state::PendingThreadResumeRequest,
 ) {
     let active_turn = {
@@ -780,7 +967,7 @@ pub(super) async fn handle_pending_thread_resume_request(
     }
 
     {
-        let pending_thread_unloads = pending_thread_unloads.lock().await;
+        let mut pending_thread_unloads = pending_thread_unloads.lock().await;
         if pending_thread_unloads.contains(&conversation_id) {
             drop(pending_thread_unloads);
             outgoing

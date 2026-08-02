@@ -1,3 +1,5 @@
+use crate::V2AgentSubtreeTransitionGuard;
+use crate::V2AgentTransitionGuard;
 use crate::agent::AgentStatus;
 use crate::config::ConstraintResult;
 use crate::elicitation::ElicitationRegistration;
@@ -26,6 +28,7 @@ use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AdditionalContextEntry;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::Event;
+use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::RolloutItem;
@@ -227,6 +230,42 @@ impl CodexThread {
         self.io.submit(op).await
     }
 
+    /// Submit inter-agent communication and wait until it is visible in the
+    /// recipient's in-memory mailbox and to unload checks. Callers may retain
+    /// transition custody across this await to keep runtime eviction from
+    /// crossing message admission.
+    pub(crate) async fn submit_inter_agent_communication_and_wait_for_admission(
+        &self,
+        communication: InterAgentCommunication,
+        parent_turn_id: Option<String>,
+    ) -> CodexResult<String> {
+        let submission_id = crate::session::new_submission_id();
+        let (pending_admission, admission) = self
+            .session
+            .pending_inter_agent_communication_admissions
+            .register(submission_id.clone());
+        self.io
+            .submit_with_id(Submission {
+                id: submission_id.clone(),
+                op: Op::InterAgentCommunication { communication },
+                client_user_message_id: None,
+                trace: None,
+                parent_turn_id,
+            })
+            .await?;
+        // Once the submission is in the target channel, caller cancellation
+        // must not erase its unload-protection marker before the handler sees it.
+        pending_admission.commit();
+        tokio::select! {
+            biased;
+            result = admission => {
+                result.map_err(|_| CodexErr::InternalAgentDied)?;
+                Ok(submission_id)
+            },
+            () = self.io.session_loop_termination.clone() => Err(CodexErr::InternalAgentDied),
+        }
+    }
+
     /// Returns the session telemetry handle for thread-scoped production instrumentation.
     pub fn session_telemetry(&self) -> SessionTelemetry {
         self.session.services.session_telemetry.clone()
@@ -234,6 +273,33 @@ impl CodexThread {
 
     pub async fn shutdown_and_wait(&self) -> CodexResult<()> {
         self.io.shutdown_and_wait().await
+    }
+
+    /// Acquire this agent tree's transition custody for `thread_id` without
+    /// loading it. Runtime eviction holds this while it verifies and unloads a
+    /// subtree so V2 delivery cannot cross the teardown boundary.
+    pub async fn acquire_v2_agent_transition_custody(
+        &self,
+        thread_id: ThreadId,
+    ) -> V2AgentTransitionGuard {
+        self.session
+            .services
+            .agent_control
+            .acquire_v2_agent_transition_custody(thread_id)
+            .await
+    }
+
+    /// Acquire transition custody for a fixed agent subtree without loading
+    /// any of its threads.
+    pub async fn acquire_v2_agent_subtree_transition_custody(
+        &self,
+        thread_ids: Vec<ThreadId>,
+    ) -> V2AgentSubtreeTransitionGuard {
+        self.session
+            .services
+            .agent_control
+            .acquire_v2_agent_subtree_transition_custody(thread_ids)
+            .await
     }
 
     /// Wait until the underlying session loop has terminated.
