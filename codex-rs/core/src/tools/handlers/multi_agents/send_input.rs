@@ -47,15 +47,19 @@ impl Handler {
             .services
             .agent_control
             .get_agent_metadata(receiver_thread_id);
-        if receiver_agent.is_some() {
+        let _activation = if receiver_agent.is_some() {
             let resume_config = build_agent_resume_config(turn.as_ref())?;
-            session
-                .services
-                .agent_control
-                .ensure_v2_agent_loaded(resume_config, receiver_thread_id)
-                .await
-                .map_err(|err| collab_agent_error(receiver_thread_id, err))?;
-        }
+            Some(
+                session
+                    .services
+                    .agent_control
+                    .activate_v2_agent(resume_config, receiver_thread_id)
+                    .await
+                    .map_err(|err| collab_agent_error(receiver_thread_id, err))?,
+            )
+        } else {
+            None
+        };
         let receiver_agent = receiver_agent.unwrap_or_default();
         if args.interrupt {
             session
@@ -87,6 +91,7 @@ impl Handler {
             .send_input(receiver_thread_id, input_items, Some(turn.sub_id.clone()))
             .await
             .map_err(|err| collab_agent_error(receiver_thread_id, err));
+        drop(_activation);
         let status = session
             .services
             .agent_control

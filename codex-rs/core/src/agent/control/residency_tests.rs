@@ -1,3 +1,4 @@
+use super::V2Residency;
 use crate::StartThreadOptions;
 use crate::ThreadManager;
 use crate::agent::AgentControl;
@@ -8,9 +9,11 @@ use crate::config::test_config;
 use crate::thread_manager::ThreadManagerState;
 use codex_features::Feature;
 use codex_login::CodexAuth;
+use codex_protocol::AgentPath;
 use codex_protocol::ThreadId;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadSource;
@@ -19,6 +22,118 @@ use codex_protocol::protocol::TurnAbortedEvent;
 use codex_protocol::protocol::TurnCompleteEvent;
 use pretty_assertions::assert_eq;
 use std::sync::Arc;
+use tokio::time::Duration;
+use tokio::time::timeout;
+
+#[tokio::test]
+async fn activation_custody_blocks_eviction_until_delivery_is_visible() {
+    let mut config = test_config().await;
+    let _ = config.features.enable(Feature::MultiAgentV2);
+    config.multi_agent_v2.max_concurrent_threads_per_session = 2;
+    let temp_home = tempfile::tempdir().expect("create temp home");
+    config.codex_home = temp_home.path().to_path_buf().try_into().unwrap();
+    config.cwd = temp_home.path().to_path_buf().try_into().unwrap();
+    let manager = ThreadManager::with_models_provider_and_home_for_tests(
+        CodexAuth::from_api_key("dummy"),
+        config.model_provider.clone(),
+        config.codex_home.to_path_buf(),
+        Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+    );
+    let root = manager
+        .start_thread(StartThreadOptions::new(config.clone()))
+        .await
+        .expect("start root thread");
+    let control = manager.agent_control();
+    let state = control.upgrade().expect("thread manager should be live");
+    let slot = control
+        .reserve_v2_residency_slot(&state, &config, /*protected_thread_id*/ None)
+        .await
+        .expect("resident slot");
+    let worker =
+        spawn_v2_subagent(&control, &state, config.clone(), root.thread_id, "worker").await;
+    slot.commit(worker.thread_id);
+    mark_thread_completed(worker.thread.as_ref()).await;
+
+    let activation = control
+        .activate_v2_agent(config.clone(), worker.thread_id)
+        .await
+        .expect("activate loaded worker");
+    let eviction_control = control.clone();
+    let eviction_state = Arc::clone(&state);
+    let eviction_config = config.clone();
+    let eviction = tokio::spawn(async move {
+        eviction_control
+            .reserve_v2_residency_slot(
+                &eviction_state,
+                &eviction_config,
+                /*protected_thread_id*/ None,
+            )
+            .await
+    });
+
+    timeout(Duration::from_secs(2), async {
+        while control.v2_residency.resident_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("eviction should select the worker before waiting for activation custody");
+    match control
+        .reserve_v2_residency_slot(&state, &config, /*protected_thread_id*/ None)
+        .await
+    {
+        Err(err) => assert!(matches!(
+            err.details(),
+            CodexErrorDetails::AgentLimitReached { max_threads: 1 }
+        )),
+        Ok(_) => panic!("a second reservation must count the runtime being evicted"),
+    }
+    worker
+        .thread
+        .session
+        .input_queue
+        .enqueue_mailbox_communication(
+            InterAgentCommunication::new(
+                AgentPath::root(),
+                AgentPath::try_from("/root/worker").expect("worker path"),
+                Vec::new(),
+                "delivery won the transition".to_string(),
+                /*trigger_turn*/ false,
+            ),
+            /*parent_turn_id*/ None,
+        )
+        .await;
+    drop(activation);
+
+    let err = match eviction.await.expect("eviction task should finish") {
+        Err(err) => err,
+        Ok(_) => panic!("pending delivery should make the only resident non-evictable"),
+    };
+    assert!(matches!(
+        err.details(),
+        CodexErrorDetails::AgentLimitReached { max_threads: 1 }
+    ));
+    assert!(manager.get_thread(worker.thread_id).await.is_ok());
+    assert!(
+        worker
+            .thread
+            .session
+            .input_queue
+            .has_pending_mailbox_items()
+            .await
+    );
+}
+
+#[tokio::test]
+async fn activation_custody_is_scoped_per_thread() {
+    let residency = V2Residency::default();
+    let first = residency.activate(ThreadId::new()).await;
+    let second = timeout(Duration::from_secs(1), residency.activate(ThreadId::new()))
+        .await
+        .expect("an unrelated thread activation must not wait for the first");
+
+    drop((first, second));
+}
 
 #[tokio::test]
 async fn residency_slot_reservation_eagerly_unloads_all_terminal_v2_agents_below_capacity() {
@@ -129,10 +244,10 @@ async fn interrupted_v2_agent_is_lost_after_residency_eviction() {
     second_slot.commit(second.thread_id);
     mark_thread_completed(second.thread.as_ref()).await;
 
-    let err = control
-        .ensure_v2_agent_loaded(config, first.thread_id)
-        .await
-        .expect_err("evicted interrupted agent should stay lost");
+    let err = match control.activate_v2_agent(config, first.thread_id).await {
+        Err(err) => err,
+        Ok(_) => panic!("evicted interrupted agent should stay lost"),
+    };
     match err.details() {
         CodexErrorDetails::ThreadNotFound(thread_id) => assert_eq!(*thread_id, first.thread_id),
         _ => panic!("expected ThreadNotFound, got {err:?}"),

@@ -710,11 +710,12 @@ async fn ensure_v2_agent_loaded_reloads_registered_unloaded_agent() {
         Ok(_) => panic!("expected thread to be removed"),
     }
 
-    harness
+    let activation = harness
         .control
-        .ensure_v2_agent_loaded(harness.config.clone(), spawned_agent.thread_id)
+        .activate_v2_agent(harness.config.clone(), spawned_agent.thread_id)
         .await
         .expect("known v2 agent should reload");
+    drop(activation);
     let _ = harness
         .manager
         .get_thread(spawned_agent.thread_id)

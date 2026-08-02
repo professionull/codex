@@ -83,10 +83,10 @@ pub(crate) async fn handle_message_string_tool(
         FunctionCallError::RespondToModel("target agent is missing an agent_path".to_string())
     })?;
     let resume_config = build_agent_resume_config(turn.as_ref())?;
-    session
+    let _activation = session
         .services
         .agent_control
-        .ensure_v2_agent_loaded(resume_config, receiver_thread_id)
+        .activate_v2_agent(resume_config, receiver_thread_id)
         .await
         .map_err(|err| collab_agent_error(receiver_thread_id, err))?;
     let author = turn
@@ -113,6 +113,7 @@ pub(crate) async fn handle_message_string_tool(
         .send_inter_agent_communication(receiver_thread_id, communication, context, parent_turn_id)
         .await
         .map_err(|err| collab_agent_error(receiver_thread_id, err));
+    drop(_activation);
     result?;
     emit_sub_agent_activity(
         &session,
