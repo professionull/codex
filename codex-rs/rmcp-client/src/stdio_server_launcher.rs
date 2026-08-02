@@ -851,6 +851,72 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn local_stdio_admission_refuses_before_spawn_under_low_rlimit() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let marker = temp_dir.path().join("spawned");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("stdio_server_launcher::tests::local_stdio_admission_low_rlimit_helper")
+            .arg("--nocapture")
+            .env("CODEX_TEST_LOCAL_STDIO_LOW_RLIMIT", &marker)
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "low-RLIMIT helper failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!marker.exists(), "refused command must not be spawned");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_stdio_admission_low_rlimit_helper() {
+        let Some(marker) = std::env::var_os("CODEX_TEST_LOCAL_STDIO_LOW_RLIMIT") else {
+            return;
+        };
+
+        let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+        // SAFETY: getrlimit initializes `limit` when it returns zero.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: the successful call above initialized `limit`.
+        let mut limit = unsafe { limit.assume_init() };
+        let test_soft_limit =
+            libc::rlim_t::try_from(MIN_RESERVED_PROCESS_FDS + LOCAL_STDIO_FDS_PER_SERVER).unwrap();
+        assert!(test_soft_limit <= limit.rlim_max);
+        limit.rlim_cur = test_soft_limit;
+        // SAFETY: `limit` is initialized and keeps the existing hard limit.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        assert_eq!(local_stdio_server_capacity(), Some(1));
+
+        let command = StdioServerCommand::new(
+            "/usr/bin/touch".into(),
+            vec![marker.clone()],
+            None,
+            Vec::new(),
+            None,
+            McpProtocolMode::Legacy,
+        );
+        let result = LocalStdioServerLauncher::new(std::env::current_dir().unwrap())
+            .launch(command)
+            .await;
+        let error = match result {
+            Ok(_) => panic!("live descriptor accounting admitted an unsafe spawn"),
+            Err(error) => error,
+        };
+        let message = error.to_string();
+        assert!(message.contains("open file descriptors"), "{message}");
+        assert!(message.contains("descriptors reserved"), "{message}");
+        assert!(!Path::new(&marker).exists());
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn sequential_local_stdio_cohorts_reuse_budget_with_retained_process_handles() {
         let budget = Arc::new(Semaphore::new(1));
