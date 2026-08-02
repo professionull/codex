@@ -100,7 +100,6 @@ async fn activation_custody_blocks_eviction_until_delivery_is_visible() {
                 "delivery won the transition".to_string(),
                 /*trigger_turn*/ false,
             ),
-            /*parent_turn_id*/ None,
         )
         .await;
     drop(activation);
