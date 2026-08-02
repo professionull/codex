@@ -3224,9 +3224,19 @@ fn multi_agent_v2_completion_holds_parent_custody_until_mailbox_admission() {
                 let child_path = AgentPath::root().join("worker").expect("child path");
                 let child_thread_id = harness
                     .control
-                    .spawn_agent(
+                    .spawn_agent_with_communication(
                         config,
-                        text_input("child task"),
+                        InterAgentCommunication::new(
+                            AgentPath::root(),
+                            child_path.clone(),
+                            Vec::new(),
+                            "child setup".to_string(),
+                            /*trigger_turn*/ false,
+                        ),
+                        AgentCommunicationContext::new(
+                            AgentCommunicationKind::Spawn,
+                            root_thread_id,
+                        ),
                         Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
                             parent_thread_id: root_thread_id,
                             depth: 1,
@@ -3234,9 +3244,11 @@ fn multi_agent_v2_completion_holds_parent_custody_until_mailbox_admission() {
                             agent_nickname: None,
                             agent_role: Some("explorer".to_string()),
                         })),
+                        SpawnAgentOptions::default(),
                     )
                     .await
-                    .expect("child should spawn");
+                    .expect("child should spawn")
+                    .thread_id;
                 let child_thread = harness
                     .manager
                     .get_thread(child_thread_id)
