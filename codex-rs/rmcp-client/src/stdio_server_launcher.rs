@@ -744,6 +744,69 @@ mod tests {
         assert_eq!(retained_processes.len(), 8);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_stdio_budget_stays_charged_through_process_group_escalation() {
+        let budget = Arc::new(Semaphore::new(1));
+        let permit = Arc::new(Arc::clone(&budget).try_acquire_owned().unwrap());
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("trap '' TERM; printf 'ready\\n' >&2; while :; do sleep 60; done")
+            .kill_on_drop(true)
+            .process_group(0);
+        let (inner, stderr) = LocalStdioTransport::spawn(command, "test".to_string()).unwrap();
+        let stderr_permit = Arc::clone(&permit);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let stderr_task = tokio::spawn(async move {
+            let _stderr_permit = stderr_permit;
+            let mut ready_tx = Some(ready_tx);
+            let mut reader = BufReader::new(stderr.expect("stderr pipe")).lines();
+            while let Some(line) = reader.next_line().await.unwrap() {
+                if line == "ready"
+                    && let Some(ready_tx) = ready_tx.take()
+                {
+                    let _ = ready_tx.send(());
+                }
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), ready_rx)
+            .await
+            .expect("child readiness timeout")
+            .expect("child readiness sender dropped");
+
+        let process_id = inner.id().expect("spawned process id");
+        let process = StdioServerProcessHandle::local(
+            "test".to_string(),
+            Some(LocalProcessTerminator::new(process_id)),
+        );
+        let mut transport = StdioServerTransport {
+            inner: StdioServerTransportInner::LocalModern(inner),
+            process: process.clone(),
+            _local_stdio_budget_permit: Some(permit),
+        };
+
+        let termination_started = tokio::time::Instant::now();
+        process.terminate().await.unwrap();
+        let close_task = tokio::spawn(async move {
+            transport.close().await.unwrap();
+            transport
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!close_task.is_finished());
+        assert_eq!(budget.available_permits(), 0);
+
+        let transport = tokio::time::timeout(Duration::from_secs(5), close_task)
+            .await
+            .expect("process-group escalation timeout")
+            .unwrap();
+        assert!(termination_started.elapsed() >= PROCESS_GROUP_TERM_GRACE_PERIOD);
+        stderr_task.await.unwrap();
+        assert_eq!(budget.available_permits(), 0);
+        drop(transport);
+        assert_eq!(budget.available_permits(), 1);
+    }
+
     #[test]
     fn remote_env_policy_uses_core_env_without_remote_source_vars() {
         let policy = ExecutorStdioServerLauncher::remote_env_policy(&[]);
