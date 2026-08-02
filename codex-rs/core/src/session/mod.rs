@@ -4091,6 +4091,7 @@ impl Session {
 
     pub(crate) async fn has_active_turn_or_pending_mailbox_input(&self) -> bool {
         self.active_turn.lock().await.is_some()
+            || self.pending_user_message_admissions.has_pending()
             || self
                 .pending_inter_agent_communication_admissions
                 .has_pending()

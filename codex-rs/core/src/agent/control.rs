@@ -174,8 +174,23 @@ impl AgentControl {
         let state = self.upgrade()?;
         self.ensure_execution_capacity_for_turn_start(agent_id, /*starts_turn*/ true)
             .await?;
-        self.send_input_after_capacity_check(agent_id, &state, input, parent_turn_id)
-            .await
+        let op = Op::from(input);
+        let thread = state.get_thread(agent_id).await?;
+        state.record_op_for_test(agent_id, &op);
+        self.handle_thread_request_result(
+            agent_id,
+            &state,
+            thread
+                .submit_user_input_after_capacity_check_and_wait_for_admission(
+                    op,
+                    /*trace*/ None,
+                    /*client_user_message_id*/ None,
+                    parent_turn_id,
+                )
+                .await
+                .map(|(submission_id, _admission)| submission_id),
+        )
+        .await
     }
 
     async fn send_input_after_capacity_check(

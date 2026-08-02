@@ -397,8 +397,32 @@ impl CodexThread {
             .agent_control
             .ensure_execution_capacity_for_op(self.session.thread_id(), &op)
             .await?;
+        self.submit_user_input_after_capacity_check_and_wait_for_admission(
+            op,
+            trace,
+            client_user_message_id,
+            /*parent_turn_id*/ None,
+        )
+        .await
+    }
+
+    /// Submit already-capacity-checked user input and wait until Core has
+    /// started or steered a turn. The accepted submission remains visible to
+    /// unload checks if the caller is cancelled while waiting.
+    pub(crate) async fn submit_user_input_after_capacity_check_and_wait_for_admission(
+        &self,
+        op: Op,
+        trace: Option<W3cTraceContext>,
+        client_user_message_id: Option<String>,
+        parent_turn_id: Option<String>,
+    ) -> CodexResult<(String, UserMessageAdmission)> {
+        if !matches!(op, Op::UserInput { .. }) {
+            return Err(CodexErr::InvalidRequest(
+                "user message admission requires user input".to_string(),
+            ));
+        }
         let submission_id = crate::session::new_submission_id();
-        let (_pending_admission, admission) = self
+        let (pending_admission, admission) = self
             .session
             .pending_user_message_admissions
             .register(submission_id.clone());
@@ -408,9 +432,12 @@ impl CodexThread {
                 op,
                 client_user_message_id,
                 trace,
-                parent_turn_id: None,
+                parent_turn_id,
             })
             .await?;
+        // Once the submission is in the target channel, caller cancellation
+        // must not erase its unload-protection marker before the handler sees it.
+        pending_admission.commit();
         tokio::select! {
             biased;
             result = admission => {
