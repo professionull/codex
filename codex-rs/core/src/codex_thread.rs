@@ -304,6 +304,23 @@ impl CodexThread {
         trace: Option<W3cTraceContext>,
         client_user_message_id: Option<String>,
     ) -> CodexResult<UserMessageAdmission> {
+        self.submit_user_input_and_wait_for_admission_with_submission_id(
+            op,
+            trace,
+            client_user_message_id,
+        )
+        .await
+        .map(|(_, admission)| admission)
+    }
+
+    /// Waits for Core to admit user input while retaining the submission ID
+    /// assigned before admission.
+    pub async fn submit_user_input_and_wait_for_admission_with_submission_id(
+        &self,
+        op: Op,
+        trace: Option<W3cTraceContext>,
+        client_user_message_id: Option<String>,
+    ) -> CodexResult<(String, UserMessageAdmission)> {
         if !matches!(op, Op::UserInput { .. }) {
             return Err(CodexErr::InvalidRequest(
                 "user message admission requires user input".to_string(),
@@ -330,9 +347,20 @@ impl CodexThread {
             .await?;
         tokio::select! {
             biased;
-            result = admission => result.map_err(|_| CodexErr::InternalAgentDied)?,
+            result = admission => {
+                let admission = result.map_err(|_| CodexErr::InternalAgentDied)??;
+                Ok((submission_id, admission))
+            },
             () = self.io.session_loop_termination.clone() => Err(CodexErr::InternalAgentDied),
         }
+    }
+
+    /// Returns whether this thread has admitted work or queued mailbox input
+    /// that must survive an unload eligibility check.
+    pub async fn has_active_turn_or_pending_mailbox_input(&self) -> bool {
+        self.session
+            .has_active_turn_or_pending_mailbox_input()
+            .await
     }
 
     /// Persist whether this thread is eligible for future memory generation.

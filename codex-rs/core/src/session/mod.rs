@@ -4050,6 +4050,11 @@ impl Session {
         }
     }
 
+    pub(crate) async fn has_active_turn_or_pending_mailbox_input(&self) -> bool {
+        self.active_turn.lock().await.is_some()
+            || self.input_queue.has_pending_mailbox_items().await
+    }
+
     pub(crate) fn hooks(&self) -> Arc<Hooks> {
         self.services.hooks.load_full()
     }

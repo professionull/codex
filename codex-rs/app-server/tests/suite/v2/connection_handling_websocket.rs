@@ -17,10 +17,20 @@ use codex_app_server_protocol::JSONRPCResponse;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ThreadLoadedListParams;
 use codex_app_server_protocol::ThreadLoadedListResponse;
+use codex_app_server_protocol::ThreadReadParams;
+use codex_app_server_protocol::ThreadReadResponse;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
+use codex_app_server_protocol::ThreadUnsubscribeParams;
+use codex_app_server_protocol::TurnStartParams;
+use codex_app_server_protocol::TurnStartResponse;
+use codex_app_server_protocol::TurnStatus;
+use codex_app_server_protocol::UserInput as V2UserInput;
 use codex_core::config::set_project_trust_level;
 use codex_protocol::config_types::TrustLevel;
+use core_test_support::responses;
+use core_test_support::streaming_sse::StreamingSseChunk;
+use core_test_support::streaming_sse::start_streaming_sse_server;
 use futures::SinkExt;
 use futures::StreamExt;
 use hmac::Hmac;
@@ -478,6 +488,151 @@ async fn websocket_disconnect_keeps_last_subscribed_thread_loaded_until_idle_tim
     Ok(())
 }
 
+#[tokio::test]
+async fn concurrent_turn_start_and_pressure_start_never_kill_admitted_work() -> Result<()> {
+    let (finish_turn_tx, finish_turn_rx) = tokio::sync::oneshot::channel();
+    let (server, mut completions) = start_streaming_sse_server(vec![vec![
+        StreamingSseChunk {
+            gate: None,
+            body: responses::sse(vec![responses::ev_response_created("resp-race")]),
+        },
+        StreamingSseChunk {
+            gate: Some(finish_turn_rx),
+            body: responses::sse(vec![
+                responses::ev_assistant_message("msg-race", "Done"),
+                responses::ev_completed("resp-race"),
+            ]),
+        },
+    ]])
+    .await;
+    let turn_stream_completed = completions.remove(0);
+    let codex_home = TempDir::new()?;
+    create_config_toml(codex_home.path(), server.uri(), "never")?;
+
+    let (mut process, bind_addr) = spawn_websocket_server(codex_home.path()).await?;
+    let mut turn_client = connect_websocket(bind_addr).await?;
+    let mut pressure_client = connect_websocket(bind_addr).await?;
+    send_initialize_request(&mut turn_client, /*id*/ 1, "turn_client").await?;
+    read_response_for_id(&mut turn_client, /*id*/ 1).await?;
+    send_initialize_request(&mut pressure_client, /*id*/ 2, "pressure_client").await?;
+    read_response_for_id(&mut pressure_client, /*id*/ 2).await?;
+
+    let mut warm_thread_ids = Vec::new();
+    for offset in 0..4 {
+        let thread_id = start_thread(&mut turn_client, 10 + offset).await?;
+        send_request(
+            &mut turn_client,
+            "thread/unsubscribe",
+            20 + offset,
+            Some(serde_json::to_value(ThreadUnsubscribeParams {
+                thread_id: thread_id.clone(),
+            })?),
+        )
+        .await?;
+        read_response_for_id(&mut turn_client, 20 + offset).await?;
+        warm_thread_ids.push(thread_id);
+    }
+    let target_thread_id = warm_thread_ids
+        .iter()
+        .min()
+        .cloned()
+        .context("four warm threads")?;
+
+    let turn_params = serde_json::to_value(TurnStartParams {
+        thread_id: target_thread_id.clone(),
+        input: vec![V2UserInput::Text {
+            text: "complete this admitted turn".to_string(),
+            text_elements: Vec::new(),
+        }],
+        ..Default::default()
+    })?;
+    let pressure_params = serde_json::to_value(ThreadStartParams {
+        model: Some("mock-model".to_string()),
+        ..Default::default()
+    })?;
+    tokio::try_join!(
+        send_request(
+            &mut turn_client,
+            "turn/start",
+            /*id*/ 100,
+            Some(turn_params)
+        ),
+        send_request(
+            &mut pressure_client,
+            "thread/start",
+            /*id*/ 101,
+            Some(pressure_params),
+        )
+    )?;
+
+    let (turn_outcome, pressure_response) = tokio::try_join!(
+        read_response_or_error_for_id(&mut turn_client, /*id*/ 100),
+        read_response_for_id(&mut pressure_client, /*id*/ 101),
+    )?;
+    let _: ThreadStartResponse = to_response(pressure_response)?;
+
+    match turn_outcome {
+        JSONRPCMessage::Response(response) => {
+            let turn: TurnStartResponse = to_response(response)?;
+            let loaded = request_loaded_threads(&mut pressure_client, /*id*/ 102).await?;
+            assert!(loaded.data.contains(&target_thread_id));
+
+            finish_turn_tx
+                .send(())
+                .map_err(|_| anyhow::anyhow!("turn completion gate receiver dropped"))?;
+            timeout(DEFAULT_READ_TIMEOUT, turn_stream_completed)
+                .await
+                .context("timed out completing admitted turn")??;
+            let turn_id = turn.turn.id;
+            timeout(DEFAULT_READ_TIMEOUT, async {
+                let mut request_id = 110;
+                loop {
+                    send_request(
+                        &mut turn_client,
+                        "thread/read",
+                        request_id,
+                        Some(serde_json::to_value(ThreadReadParams {
+                            thread_id: target_thread_id.clone(),
+                            include_turns: true,
+                        })?),
+                    )
+                    .await?;
+                    let response = read_response_for_id(&mut turn_client, request_id).await?;
+                    let response: ThreadReadResponse = to_response(response)?;
+                    if response.thread.turns.iter().any(|candidate| {
+                        candidate.id == turn_id && candidate.status == TurnStatus::Completed
+                    }) {
+                        return Ok::<(), anyhow::Error>(());
+                    }
+                    request_id += 1;
+                    sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .context("admitted turn did not become durably completed")??;
+
+            let loaded = request_loaded_threads(&mut pressure_client, /*id*/ 103).await?;
+            assert!(loaded.data.contains(&target_thread_id));
+        }
+        JSONRPCMessage::Error(error) => {
+            assert!(
+                error.error.message.contains("thread not found")
+                    || error.error.message.contains("is closing"),
+                "unexpected turn/start refusal: {}",
+                error.error.message
+            );
+        }
+        other => bail!("unexpected turn/start outcome: {other:?}"),
+    }
+
+    process
+        .kill()
+        .await
+        .context("failed to stop websocket app-server process")?;
+    server.shutdown().await;
+    Ok(())
+}
+
 pub(super) async fn spawn_websocket_server(codex_home: &Path) -> Result<(Child, SocketAddr)> {
     spawn_websocket_server_with_args(codex_home, "ws://127.0.0.1:0", &[]).await
 }
@@ -828,6 +983,18 @@ pub(super) async fn read_response_for_id(
             && response.id == target_id
         {
             return Ok(response);
+        }
+    }
+}
+
+async fn read_response_or_error_for_id(stream: &mut WsClient, id: i64) -> Result<JSONRPCMessage> {
+    let target_id = RequestId::Integer(id);
+    loop {
+        let message = read_jsonrpc_message(stream).await?;
+        match &message {
+            JSONRPCMessage::Response(response) if response.id == target_id => return Ok(message),
+            JSONRPCMessage::Error(error) if error.id == target_id => return Ok(message),
+            _ => {}
         }
     }
 }
