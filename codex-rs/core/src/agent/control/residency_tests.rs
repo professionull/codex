@@ -92,15 +92,13 @@ async fn activation_custody_blocks_eviction_until_delivery_is_visible() {
         .thread
         .session
         .input_queue
-        .enqueue_mailbox_communication(
-            InterAgentCommunication::new(
-                AgentPath::root(),
-                AgentPath::try_from("/root/worker").expect("worker path"),
-                Vec::new(),
-                "delivery won the transition".to_string(),
-                /*trigger_turn*/ false,
-            ),
-        )
+        .enqueue_mailbox_communication(InterAgentCommunication::new(
+            AgentPath::root(),
+            AgentPath::try_from("/root/worker").expect("worker path"),
+            Vec::new(),
+            "delivery won the transition".to_string(),
+            /*trigger_turn*/ false,
+        ))
         .await;
     drop(activation);
 

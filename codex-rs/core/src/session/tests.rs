@@ -10275,15 +10275,13 @@ async fn unload_eligibility_observes_pending_mailbox_input() {
 
     session
         .input_queue
-        .enqueue_mailbox_communication(
-            InterAgentCommunication::new(
-                AgentPath::root(),
-                AgentPath::root(),
-                Vec::new(),
-                "pending queue-only mail".to_string(),
-                /*trigger_turn*/ false,
-            ),
-        )
+        .enqueue_mailbox_communication(InterAgentCommunication::new(
+            AgentPath::root(),
+            AgentPath::root(),
+            Vec::new(),
+            "pending queue-only mail".to_string(),
+            /*trigger_turn*/ false,
+        ))
         .await;
 
     assert!(session.has_active_turn_or_pending_mailbox_input().await);
