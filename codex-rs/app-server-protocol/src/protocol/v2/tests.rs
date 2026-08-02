@@ -2480,10 +2480,10 @@ fn mcp_server_status_updated_serializes_failure_reason() {
     let notification =
         ServerNotification::McpServerStatusUpdated(McpServerStatusUpdatedNotification {
             thread_id: Some("thread-1".to_string()),
-            name: "expired-oauth".to_string(),
+            name: "local-stdio".to_string(),
             status: McpServerStartupState::Failed,
-            error: Some("OAuth credentials expired".to_string()),
-            failure_reason: Some(McpServerStartupFailureReason::ReauthenticationRequired),
+            error: Some("local MCP stdio process budget exhausted".to_string()),
+            failure_reason: Some(McpServerStartupFailureReason::ResourceExhausted),
         });
 
     assert_eq!(
@@ -2492,10 +2492,10 @@ fn mcp_server_status_updated_serializes_failure_reason() {
             "method": "mcpServer/startupStatus/updated",
             "params": {
                 "threadId": "thread-1",
-                "name": "expired-oauth",
+                "name": "local-stdio",
                 "status": "failed",
-                "error": "OAuth credentials expired",
-                "failureReason": "reauthenticationRequired",
+                "error": "local MCP stdio process budget exhausted",
+                "failureReason": "resourceExhausted",
             },
         })
     );

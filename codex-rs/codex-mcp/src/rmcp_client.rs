@@ -60,6 +60,7 @@ use codex_rmcp_client::RmcpClient;
 use codex_rmcp_client::StdioServerLauncher;
 use codex_rmcp_client::ToolWithConnectorId;
 use codex_rmcp_client::is_authentication_required_error;
+use codex_rmcp_client::is_resource_exhaustion_error;
 use futures::future::BoxFuture;
 use futures::future::FutureExt;
 use futures::future::Shared;
@@ -558,6 +559,7 @@ pub(crate) enum StartupOutcomeError {
     Failed {
         error: String,
         is_authentication_required: bool,
+        is_resource_exhausted: bool,
     },
 }
 
@@ -571,14 +573,26 @@ impl StartupOutcomeError {
             } => *is_authentication_required,
         }
     }
+
+    pub(crate) fn is_resource_exhausted(&self) -> bool {
+        match self {
+            Self::Cancelled => false,
+            Self::Failed {
+                is_resource_exhausted,
+                ..
+            } => *is_resource_exhausted,
+        }
+    }
 }
 
 impl From<anyhow::Error> for StartupOutcomeError {
     fn from(error: anyhow::Error) -> Self {
         let is_authentication_required = is_authentication_required_error(&error);
+        let is_resource_exhausted = is_resource_exhaustion_error(&error);
         Self::Failed {
             error: error.to_string(),
             is_authentication_required,
+            is_resource_exhausted,
         }
     }
 }

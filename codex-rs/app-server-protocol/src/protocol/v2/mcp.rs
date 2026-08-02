@@ -26,7 +26,8 @@ v2_enum_from_core!(
 
 v2_enum_from_core!(
     pub enum McpServerStartupFailureReason from codex_protocol::protocol::McpStartupFailureReason {
-        ReauthenticationRequired
+        ReauthenticationRequired,
+        ResourceExhausted
     }
 );
 

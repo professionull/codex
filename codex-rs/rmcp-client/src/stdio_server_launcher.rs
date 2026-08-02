@@ -67,6 +67,7 @@ use crate::executor_process_transport::ExecutorProcessTransport;
 use crate::local_stdio_transport::LocalStdioTransport;
 use crate::program_resolver;
 use crate::protocol_mode::McpProtocolMode;
+use crate::startup_error::resource_exhausted_io_error;
 use crate::utils::create_env_for_mcp_server;
 use crate::utils::create_env_overlay_for_remote_mcp_server;
 use crate::utils::remote_mcp_env_var_names;
@@ -240,14 +241,14 @@ const LOCAL_STDIO_FDS_PER_SERVER: usize = 4;
 const LOCAL_STDIO_FDS_PER_SERVER: usize = 3;
 
 #[cfg(unix)]
-static LOCAL_STDIO_PROCESS_BUDGET: LazyLock<Result<Option<Arc<Semaphore>>, String>> = LazyLock::new(
+static LOCAL_STDIO_PROCESS_BUDGET: LazyLock<io::Result<Option<Arc<Semaphore>>>> = LazyLock::new(
     || {
         local_stdio_server_capacity()
             .map(|capacity| capacity.map(|capacity| Arc::new(Semaphore::new(capacity))))
             .map_err(|error| {
-                format!(
+                resource_exhausted_io_error(format!(
                     "local MCP stdio process budget exhausted; unable to read the process file-descriptor limit: {error}"
-                )
+                ))
             })
     },
 );
@@ -361,14 +362,14 @@ fn local_stdio_admission_preserves_headroom(
 #[cfg(unix)]
 fn ensure_local_stdio_fd_headroom(additional_fds: usize) -> io::Result<()> {
     let Some(soft_limit) = local_stdio_soft_fd_limit().map_err(|error| {
-        io::Error::other(format!(
+        resource_exhausted_io_error(format!(
             "local MCP stdio process budget exhausted; unable to read the process file-descriptor limit: {error}"
         ))
     })? else {
         return Ok(());
     };
     let current_open_fds = current_process_open_fd_count().map_err(|error| {
-        io::Error::other(format!(
+        resource_exhausted_io_error(format!(
             "local MCP stdio process budget exhausted; unable to count open file descriptors: {error}"
         ))
     })?;
@@ -376,7 +377,7 @@ fn ensure_local_stdio_fd_headroom(additional_fds: usize) -> io::Result<()> {
         return Ok(());
     }
 
-    Err(io::Error::other(format!(
+    Err(resource_exhausted_io_error(format!(
         "local MCP stdio process budget exhausted; refusing launch with {current_open_fds} open file descriptors, {additional_fds} additional descriptors, soft limit {soft_limit}, and {} descriptors reserved",
         local_stdio_reserved_fd_headroom(soft_limit)
     )))
@@ -386,7 +387,7 @@ fn ensure_local_stdio_fd_headroom(additional_fds: usize) -> io::Result<()> {
 fn acquire_local_stdio_budget_permit() -> io::Result<Option<Arc<OwnedSemaphorePermit>>> {
     let budget = LOCAL_STDIO_PROCESS_BUDGET
         .as_ref()
-        .map_err(|message| io::Error::other(message.clone()))?;
+        .map_err(|error| resource_exhausted_io_error(error.to_string()))?;
     let Some(budget) = budget else {
         return Ok(None);
     };
@@ -395,7 +396,7 @@ fn acquire_local_stdio_budget_permit() -> io::Result<Option<Arc<OwnedSemaphorePe
         .map(Arc::new)
         .map(Some)
         .map_err(|_| {
-            io::Error::other(
+            resource_exhausted_io_error(
                 "local MCP stdio process budget exhausted; refusing to consume reserved file-descriptor headroom",
             )
         })
