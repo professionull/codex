@@ -579,33 +579,64 @@ use token_usage_replay::send_thread_token_usage_update_to_connection;
 fn resolve_request_cwd(cwd: Option<PathBuf>) -> Result<Option<AbsolutePathBuf>, JSONRPCErrorError> {
     cwd.map(|cwd| {
         AbsolutePathBuf::relative_to_current_dir(path_utils::normalize_for_native_workdir(cwd))
-            .map_err(request_cwd_resolution_error)
+            .map_err(|err| cwd_resolution_error(CwdResolutionContext::Request, err))
     })
     .transpose()
 }
 
-fn request_cwd_resolution_error(err: IoError) -> JSONRPCErrorError {
+enum CwdResolutionContext<'a> {
+    Request,
+    ThreadListFilter(&'a str),
+}
+
+fn cwd_resolution_error(context: CwdResolutionContext<'_>, err: IoError) -> JSONRPCErrorError {
     if is_file_descriptor_exhaustion(&err) {
-        resource_exhausted(format!(
-            "resource exhausted while resolving cwd (file descriptors): {err}"
-        ))
-    } else if err.kind() == std::io::ErrorKind::InvalidInput {
-        invalid_request(format!("invalid cwd: {err}"))
-    } else {
-        internal_error(format!("failed to resolve cwd: {err}"))
+        return match context {
+            CwdResolutionContext::Request => resource_exhausted(format!(
+                "resource exhausted while resolving cwd (file descriptors): {err}"
+            )),
+            CwdResolutionContext::ThreadListFilter(cwd) => resource_exhausted(format!(
+                "resource exhausted while resolving thread/list cwd filter `{cwd}` (file descriptors): {err}"
+            )),
+        };
+    }
+
+    match context {
+        CwdResolutionContext::Request if err.kind() == std::io::ErrorKind::InvalidInput => {
+            invalid_request(format!("invalid cwd: {err}"))
+        }
+        CwdResolutionContext::Request => internal_error(format!("failed to resolve cwd: {err}")),
+        CwdResolutionContext::ThreadListFilter(cwd) => {
+            invalid_params(format!("invalid thread/list cwd filter `{cwd}`: {err}"))
+        }
     }
 }
 
-fn is_file_descriptor_exhaustion(err: &IoError) -> bool {
-    #[cfg(unix)]
-    if matches!(err.raw_os_error(), Some(code) if code == libc::EMFILE || code == libc::ENFILE) {
-        return true;
-    }
+fn is_file_descriptor_exhaustion(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(err);
+    while let Some(source) = current {
+        if let Some(io_error) = source.downcast_ref::<IoError>() {
+            #[cfg(unix)]
+            if matches!(io_error.raw_os_error(), Some(code) if code == libc::EMFILE || code == libc::ENFILE)
+            {
+                return true;
+            }
 
-    // Windows ERROR_TOO_MANY_OPEN_FILES.
-    #[cfg(windows)]
-    if err.raw_os_error() == Some(4) {
-        return true;
+            // Windows ERROR_TOO_MANY_OPEN_FILES.
+            #[cfg(windows)]
+            if io_error.raw_os_error() == Some(4) {
+                return true;
+            }
+
+            // `std::io::Error::source()` skips the custom error stored by
+            // `Error::other`, so inspect `get_ref()` directly to preserve every
+            // layer of a wrapped I/O error chain.
+            current = io_error
+                .get_ref()
+                .map(|source| source as &(dyn std::error::Error + 'static));
+            continue;
+        }
+        current = source.source();
     }
 
     false
@@ -622,7 +653,10 @@ mod request_cwd_tests {
     #[test]
     fn file_descriptor_exhaustion_is_not_reported_as_invalid_cwd() {
         for raw_os_error in [libc::EMFILE, libc::ENFILE] {
-            let error = request_cwd_resolution_error(IoError::from_raw_os_error(raw_os_error));
+            let error = cwd_resolution_error(
+                CwdResolutionContext::Request,
+                IoError::from_raw_os_error(raw_os_error),
+            );
 
             assert_eq!(error.code, OVERLOADED_ERROR_CODE);
             assert!(
@@ -638,10 +672,32 @@ mod request_cwd_tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn wrapped_file_descriptor_exhaustion_is_classified_from_its_source_chain() {
+        let error = cwd_resolution_error(
+            CwdResolutionContext::ThreadListFilter("/srv/repo"),
+            IoError::other(IoError::from_raw_os_error(libc::EMFILE)),
+        );
+
+        assert_eq!(error.code, OVERLOADED_ERROR_CODE);
+        assert_eq!(
+            error.data,
+            Some(serde_json::json!({ "reason": "resourceExhausted" }))
+        );
+        assert!(
+            error
+                .message
+                .starts_with("resource exhausted while resolving thread/list cwd filter")
+        );
+        assert!(!error.message.contains("invalid thread/list cwd filter"));
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_file_descriptor_exhaustion_is_not_reported_as_invalid_cwd() {
-        let error = request_cwd_resolution_error(IoError::from_raw_os_error(4));
+        let error =
+            cwd_resolution_error(CwdResolutionContext::Request, IoError::from_raw_os_error(4));
 
         assert_eq!(error.code, OVERLOADED_ERROR_CODE);
         assert!(!error.message.contains("invalid cwd"));
@@ -649,10 +705,10 @@ mod request_cwd_tests {
 
     #[test]
     fn invalid_cwd_input_remains_an_invalid_request() {
-        let error = request_cwd_resolution_error(IoError::new(
-            std::io::ErrorKind::InvalidInput,
-            "invalid path",
-        ));
+        let error = cwd_resolution_error(
+            CwdResolutionContext::Request,
+            IoError::new(std::io::ErrorKind::InvalidInput, "invalid path"),
+        );
 
         assert_eq!(error.code, INVALID_REQUEST_ERROR_CODE);
         assert_eq!(error.message, "invalid cwd: invalid path");
@@ -660,10 +716,10 @@ mod request_cwd_tests {
 
     #[test]
     fn other_cwd_io_errors_are_internal_errors() {
-        let error = request_cwd_resolution_error(IoError::new(
-            std::io::ErrorKind::PermissionDenied,
-            "cwd unavailable",
-        ));
+        let error = cwd_resolution_error(
+            CwdResolutionContext::Request,
+            IoError::new(std::io::ErrorKind::PermissionDenied, "cwd unavailable"),
+        );
 
         assert_eq!(error.code, INTERNAL_ERROR_CODE);
         assert_eq!(error.message, "failed to resolve cwd: cwd unavailable");

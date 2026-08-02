@@ -204,7 +204,7 @@ fn normalize_thread_list_cwd_filters(
         let cwd = AbsolutePathBuf::relative_to_current_dir(cwd.as_str())
             .map(AbsolutePathBuf::into_path_buf)
             .map_err(|err| {
-                invalid_params(format!("invalid thread/list cwd filter `{cwd}`: {err}"))
+                cwd_resolution_error(CwdResolutionContext::ThreadListFilter(&cwd), err)
             })?;
         normalized_cwds.push(cwd);
     }
