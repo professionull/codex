@@ -890,7 +890,6 @@ mod tests {
             None,
             Vec::new(),
             None,
-            McpProtocolMode::Legacy,
         );
         let result = LocalStdioServerLauncher::new(std::env::current_dir().unwrap())
             .launch(command)
