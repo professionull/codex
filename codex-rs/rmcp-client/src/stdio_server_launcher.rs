@@ -104,6 +104,10 @@ pub struct StdioServerCommand {
 pub struct StdioServerTransport {
     inner: StdioServerTransportInner,
     process: StdioServerProcessHandle,
+    // The permit follows the transport that owns the parent-side stdio pipes,
+    // rather than the cloned process handle retained by `RmcpClient`.
+    #[cfg(unix)]
+    _local_stdio_budget_permit: Option<Arc<OwnedSemaphorePermit>>,
 }
 
 enum StdioServerTransportInner {
@@ -264,12 +268,13 @@ fn local_stdio_server_capacity_for_limit(soft_limit: usize) -> usize {
 }
 
 #[cfg(unix)]
-fn acquire_local_stdio_budget_permit() -> io::Result<Option<OwnedSemaphorePermit>> {
+fn acquire_local_stdio_budget_permit() -> io::Result<Option<Arc<OwnedSemaphorePermit>>> {
     let Some(budget) = LOCAL_STDIO_PROCESS_BUDGET.as_ref() else {
         return Ok(None);
     };
     Arc::clone(budget)
         .try_acquire_owned()
+        .map(Arc::new)
         .map(Some)
         .map_err(|_| {
             io::Error::other(
@@ -300,8 +305,6 @@ struct StdioServerProcessHandleInner {
     program_name: String,
     kind: StdioServerProcessKind,
     terminated: AtomicBool,
-    #[cfg(unix)]
-    _local_stdio_budget_permit: Option<OwnedSemaphorePermit>,
 }
 
 enum StdioServerProcessKind {
@@ -374,12 +377,16 @@ impl LocalStdioServerLauncher {
         let process = StdioServerProcessHandle::local(
             program_name.clone(),
             process_id.map(LocalProcessTerminator::new),
-            #[cfg(unix)]
-            local_stdio_budget_permit,
         );
 
         if let Some(stderr) = stderr {
+            #[cfg(unix)]
+            let local_stdio_budget_permit = local_stdio_budget_permit.clone();
             tokio::spawn(async move {
+                // Keep the budget charged until the separately owned stderr
+                // pipe has reached EOF and its reader is dropped.
+                #[cfg(unix)]
+                let _local_stdio_budget_permit = local_stdio_budget_permit;
                 let mut reader = BufReader::new(stderr).lines();
                 loop {
                     match reader.next_line().await {
@@ -399,6 +406,8 @@ impl LocalStdioServerLauncher {
         Ok(StdioServerTransport {
             inner: transport,
             process,
+            #[cfg(unix)]
+            _local_stdio_budget_permit: local_stdio_budget_permit,
         })
     }
 }
@@ -460,18 +469,12 @@ impl LocalProcessTerminator {
 }
 
 impl StdioServerProcessHandle {
-    fn local(
-        program_name: String,
-        terminator: Option<LocalProcessTerminator>,
-        #[cfg(unix)] local_stdio_budget_permit: Option<OwnedSemaphorePermit>,
-    ) -> Self {
+    fn local(program_name: String, terminator: Option<LocalProcessTerminator>) -> Self {
         Self {
             inner: Arc::new(StdioServerProcessHandleInner {
                 program_name,
                 kind: StdioServerProcessKind::Local(terminator),
                 terminated: AtomicBool::new(false),
-                #[cfg(unix)]
-                _local_stdio_budget_permit: local_stdio_budget_permit,
             }),
         }
     }
@@ -482,8 +485,6 @@ impl StdioServerProcessHandle {
                 program_name,
                 kind: StdioServerProcessKind::Executor(process),
                 terminated: AtomicBool::new(false),
-                #[cfg(unix)]
-                _local_stdio_budget_permit: None,
             }),
         }
     }
@@ -637,6 +638,8 @@ impl ExecutorStdioServerLauncher {
                 program_name,
             )),
             process,
+            #[cfg(unix)]
+            _local_stdio_budget_permit: None,
         })
     }
 
@@ -719,6 +722,46 @@ mod tests {
             local_stdio_server_capacity_for_limit(1024),
             768 / LOCAL_STDIO_FDS_PER_SERVER
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_stdio_budget_permit_follows_stdio_cohort_lifetime() {
+        let budget = Arc::new(Semaphore::new(1));
+        let permit = Arc::new(Arc::clone(&budget).try_acquire_owned().unwrap());
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("sleep 60")
+            .kill_on_drop(true)
+            .process_group(0);
+        let (inner, stderr) = LocalStdioTransport::spawn(command, "test".to_string()).unwrap();
+        let stderr_permit = Arc::clone(&permit);
+        let stderr_task = tokio::spawn(async move {
+            let _stderr_permit = stderr_permit;
+            let mut reader = BufReader::new(stderr.expect("stderr pipe")).lines();
+            while reader.next_line().await.unwrap().is_some() {}
+        });
+        let process_id = inner.id().expect("spawned process id");
+        let process = StdioServerProcessHandle::local(
+            "test".to_string(),
+            Some(LocalProcessTerminator::new(process_id)),
+        );
+        let mut transport = StdioServerTransport {
+            inner: StdioServerTransportInner::LocalModern(inner),
+            process: process.clone(),
+            _local_stdio_budget_permit: Some(permit),
+        };
+
+        assert_eq!(budget.available_permits(), 0);
+        process.terminate().await.unwrap();
+        assert_eq!(budget.available_permits(), 0);
+        transport.close().await.unwrap();
+        stderr_task.await.unwrap();
+        assert_eq!(budget.available_permits(), 0);
+        drop(transport);
+        assert_eq!(budget.available_permits(), 1);
     }
 
     #[test]
