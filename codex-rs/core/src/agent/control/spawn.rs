@@ -247,7 +247,18 @@ impl AgentControl {
         .await
     }
 
-    pub(crate) async fn ensure_v2_agent_loaded(
+    pub(crate) async fn activate_v2_agent(
+        &self,
+        config: Config,
+        thread_id: ThreadId,
+    ) -> CodexResult<super::residency::V2AgentActivation> {
+        let activation = self.v2_residency.activate(thread_id).await;
+        self.ensure_v2_agent_loaded_during_activation(config, thread_id)
+            .await?;
+        Ok(activation)
+    }
+
+    async fn ensure_v2_agent_loaded_during_activation(
         &self,
         mut config: Config,
         thread_id: ThreadId,
