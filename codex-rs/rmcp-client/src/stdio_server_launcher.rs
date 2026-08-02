@@ -21,6 +21,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::LazyLock;
+#[cfg(unix)]
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 #[cfg(unix)]
@@ -242,8 +244,14 @@ static LOCAL_STDIO_PROCESS_BUDGET: LazyLock<Option<Arc<Semaphore>>> = LazyLock::
     local_stdio_server_capacity().map(|capacity| Arc::new(Semaphore::new(capacity)))
 });
 
+// Serialize the live descriptor count with local MCP process creation. The semaphore bounds
+// resident cohorts, while this gate prevents concurrent launches from admitting against the
+// same pre-spawn descriptor snapshot.
 #[cfg(unix)]
-fn local_stdio_server_capacity() -> Option<usize> {
+static LOCAL_STDIO_ADMISSION_GATE: Mutex<()> = Mutex::new(());
+
+#[cfg(unix)]
+fn local_stdio_soft_fd_limit() -> Option<usize> {
     let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
     // SAFETY: getrlimit initializes `limit` when it returns zero.
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0 {
@@ -254,17 +262,106 @@ fn local_stdio_server_capacity() -> Option<usize> {
     if soft_limit == libc::RLIM_INFINITY {
         return None;
     }
-    let soft_limit = usize::try_from(soft_limit).ok()?;
-    Some(local_stdio_server_capacity_for_limit(soft_limit))
+    usize::try_from(soft_limit).ok()
+}
+
+#[cfg(unix)]
+fn local_stdio_server_capacity() -> Option<usize> {
+    local_stdio_soft_fd_limit().map(local_stdio_server_capacity_for_limit)
 }
 
 #[cfg(unix)]
 fn local_stdio_server_capacity_for_limit(soft_limit: usize) -> usize {
-    let reserved = MIN_RESERVED_PROCESS_FDS.max(soft_limit / 4);
+    let reserved = local_stdio_reserved_fd_headroom(soft_limit);
     soft_limit
         .saturating_sub(reserved)
         .checked_div(LOCAL_STDIO_FDS_PER_SERVER)
         .unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn local_stdio_reserved_fd_headroom(soft_limit: usize) -> usize {
+    MIN_RESERVED_PROCESS_FDS.max(soft_limit / 4)
+}
+
+#[cfg(target_os = "macos")]
+fn current_process_open_fd_count() -> io::Result<usize> {
+    let entry_size = std::mem::size_of::<libc::proc_fdinfo>();
+    let mut entry_capacity = 64usize;
+
+    loop {
+        let buffer_size = entry_capacity
+            .checked_mul(entry_size)
+            .and_then(|size| libc::c_int::try_from(size).ok())
+            .ok_or_else(|| io::Error::other("open file-descriptor count exceeded c_int"))?;
+        let mut entries =
+            Vec::<std::mem::MaybeUninit<libc::proc_fdinfo>>::with_capacity(entry_capacity);
+        // SAFETY: proc_pidinfo writes at most `buffer_size` bytes into the allocation whose
+        // capacity was computed from the same entry count. The entries are never read.
+        let bytes = unsafe {
+            libc::proc_pidinfo(
+                libc::getpid(),
+                libc::PROC_PIDLISTFDS,
+                0,
+                entries.as_mut_ptr().cast(),
+                buffer_size,
+            )
+        };
+        if bytes <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let bytes = usize::try_from(bytes)
+            .map_err(|_| io::Error::other("negative open file-descriptor byte count"))?;
+        if bytes < usize::try_from(buffer_size).unwrap_or_default() {
+            return Ok(bytes / entry_size);
+        }
+        entry_capacity = entry_capacity
+            .checked_mul(2)
+            .ok_or_else(|| io::Error::other("open file-descriptor count overflowed usize"))?;
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn current_process_open_fd_count() -> io::Result<usize> {
+    #[cfg(target_os = "linux")]
+    let fd_directory = "/proc/self/fd";
+    #[cfg(not(target_os = "linux"))]
+    let fd_directory = "/dev/fd";
+
+    let mut count = 0usize;
+    for entry in std::fs::read_dir(fd_directory)? {
+        entry?;
+        count = count.saturating_add(1);
+    }
+    // Reading the descriptor directory temporarily opens one descriptor which appears in its
+    // own listing. It is closed before this count is used for admission.
+    Ok(count.saturating_sub(1))
+}
+
+#[cfg(unix)]
+fn local_stdio_admission_preserves_headroom(
+    soft_limit: usize,
+    current_open_fds: usize,
+    additional_fds: usize,
+) -> bool {
+    let reserved = local_stdio_reserved_fd_headroom(soft_limit);
+    current_open_fds.saturating_add(additional_fds) <= soft_limit.saturating_sub(reserved)
+}
+
+#[cfg(unix)]
+fn ensure_local_stdio_fd_headroom(additional_fds: usize) -> io::Result<()> {
+    let Some(soft_limit) = local_stdio_soft_fd_limit() else {
+        return Ok(());
+    };
+    let current_open_fds = current_process_open_fd_count()?;
+    if local_stdio_admission_preserves_headroom(soft_limit, current_open_fds, additional_fds) {
+        return Ok(());
+    }
+
+    Err(io::Error::other(format!(
+        "local MCP stdio process budget exhausted; refusing launch with {current_open_fds} open file descriptors, {additional_fds} additional descriptors, soft limit {soft_limit}, and {} descriptors reserved",
+        local_stdio_reserved_fd_headroom(soft_limit)
+    )))
 }
 
 #[cfg(unix)]
@@ -351,6 +448,13 @@ impl LocalStdioServerLauncher {
         #[cfg(unix)]
         command.process_group(0);
 
+        #[cfg(unix)]
+        let local_stdio_admission_guard = LOCAL_STDIO_ADMISSION_GATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(unix)]
+        ensure_local_stdio_fd_headroom(LOCAL_STDIO_FDS_PER_SERVER)?;
+
         let (transport, stderr, process_id) = match protocol_mode {
             McpProtocolMode::Legacy => {
                 let (transport, stderr) = TokioChildProcess::builder(command)
@@ -378,6 +482,10 @@ impl LocalStdioServerLauncher {
             program_name.clone(),
             process_id.map(LocalProcessTerminator::new),
         );
+        #[cfg(unix)]
+        ensure_local_stdio_fd_headroom(0)?;
+        #[cfg(unix)]
+        drop(local_stdio_admission_guard);
 
         if let Some(stderr) = stderr {
             #[cfg(unix)]
@@ -722,6 +830,24 @@ mod tests {
             local_stdio_server_capacity_for_limit(1024),
             768 / LOCAL_STDIO_FDS_PER_SERVER
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_stdio_admission_accounts_for_live_process_fds() {
+        let highest_safe_current_count =
+            256 - local_stdio_reserved_fd_headroom(256) - LOCAL_STDIO_FDS_PER_SERVER;
+        assert!(local_stdio_admission_preserves_headroom(
+            256,
+            highest_safe_current_count,
+            LOCAL_STDIO_FDS_PER_SERVER
+        ));
+        assert!(!local_stdio_admission_preserves_headroom(
+            256,
+            highest_safe_current_count + 1,
+            LOCAL_STDIO_FDS_PER_SERVER
+        ));
+        assert!(current_process_open_fd_count().unwrap() >= 3);
     }
 
     #[cfg(unix)]
