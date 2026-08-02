@@ -3014,6 +3014,17 @@ impl ThreadRequestProcessor {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn listener_lifetime_test_handles(
+        &self,
+    ) -> (Arc<ThreadManager>, ThreadStateManager, ThreadWatchManager) {
+        (
+            Arc::clone(&self.thread_manager),
+            self.thread_state_manager.clone(),
+            self.thread_watch_manager.clone(),
+        )
+    }
+
     async fn thread_resume_inner(
         &self,
         request_id: ConnectionRequestId,

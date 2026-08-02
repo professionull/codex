@@ -1475,5 +1475,9 @@ impl MessageProcessor {
 }
 
 #[cfg(test)]
+#[path = "message_processor_listener_lifetime_tests.rs"]
+mod message_processor_listener_lifetime_tests;
+
+#[cfg(test)]
 #[path = "message_processor_tracing_tests.rs"]
 mod message_processor_tracing_tests;

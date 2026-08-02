@@ -368,6 +368,12 @@ pub(super) async fn ensure_listener_task_running(
                     )
                     .await;
                 }
+                () = conversation.wait_until_terminated() => {
+                    // Core enqueues ShutdownComplete before the session loop resolves. Keep this
+                    // branch after next_event() in the biased select so a queued terminal event is
+                    // translated before the listener releases its strong CodexThread reference.
+                    break;
+                }
                 unloading_watchers_open = unloading_state.wait_for_unloading_trigger() => {
                     if !unloading_watchers_open {
                         break;
