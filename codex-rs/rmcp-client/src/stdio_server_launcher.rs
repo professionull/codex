@@ -240,8 +240,15 @@ const LOCAL_STDIO_FDS_PER_SERVER: usize = 4;
 const LOCAL_STDIO_FDS_PER_SERVER: usize = 3;
 
 #[cfg(unix)]
-static LOCAL_STDIO_PROCESS_BUDGET: LazyLock<Option<Arc<Semaphore>>> = LazyLock::new(|| {
-    local_stdio_server_capacity().map(|capacity| Arc::new(Semaphore::new(capacity)))
+static LOCAL_STDIO_PROCESS_BUDGET: LazyLock<Result<Option<Arc<Semaphore>>, String>> =
+    LazyLock::new(|| {
+        local_stdio_server_capacity()
+            .map(|capacity| capacity.map(|capacity| Arc::new(Semaphore::new(capacity))))
+            .map_err(|error| {
+                format!(
+                    "local MCP stdio process budget exhausted; unable to read the process file-descriptor limit: {error}"
+                )
+            })
 });
 
 // Serialize the live descriptor count with local MCP process creation. The semaphore bounds
@@ -251,23 +258,25 @@ static LOCAL_STDIO_PROCESS_BUDGET: LazyLock<Option<Arc<Semaphore>>> = LazyLock::
 static LOCAL_STDIO_ADMISSION_GATE: Mutex<()> = Mutex::new(());
 
 #[cfg(unix)]
-fn local_stdio_soft_fd_limit() -> Option<usize> {
+fn local_stdio_soft_fd_limit() -> io::Result<Option<usize>> {
     let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
     // SAFETY: getrlimit initializes `limit` when it returns zero.
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0 {
-        return None;
+        return Err(io::Error::last_os_error());
     }
     // SAFETY: the successful call above initialized `limit`.
     let soft_limit = unsafe { limit.assume_init() }.rlim_cur;
     if soft_limit == libc::RLIM_INFINITY {
-        return None;
+        return Ok(None);
     }
-    usize::try_from(soft_limit).ok()
+    usize::try_from(soft_limit)
+        .map(Some)
+        .map_err(|_| io::Error::other("soft file-descriptor limit exceeded usize"))
 }
 
 #[cfg(unix)]
-fn local_stdio_server_capacity() -> Option<usize> {
-    local_stdio_soft_fd_limit().map(local_stdio_server_capacity_for_limit)
+fn local_stdio_server_capacity() -> io::Result<Option<usize>> {
+    local_stdio_soft_fd_limit().map(|limit| limit.map(local_stdio_server_capacity_for_limit))
 }
 
 #[cfg(unix)]
@@ -350,10 +359,18 @@ fn local_stdio_admission_preserves_headroom(
 
 #[cfg(unix)]
 fn ensure_local_stdio_fd_headroom(additional_fds: usize) -> io::Result<()> {
-    let Some(soft_limit) = local_stdio_soft_fd_limit() else {
+    let Some(soft_limit) = local_stdio_soft_fd_limit().map_err(|error| {
+        io::Error::other(format!(
+            "local MCP stdio process budget exhausted; unable to read the process file-descriptor limit: {error}"
+        ))
+    })? else {
         return Ok(());
     };
-    let current_open_fds = current_process_open_fd_count()?;
+    let current_open_fds = current_process_open_fd_count().map_err(|error| {
+        io::Error::other(format!(
+            "local MCP stdio process budget exhausted; unable to count open file descriptors: {error}"
+        ))
+    })?;
     if local_stdio_admission_preserves_headroom(soft_limit, current_open_fds, additional_fds) {
         return Ok(());
     }
@@ -366,7 +383,10 @@ fn ensure_local_stdio_fd_headroom(additional_fds: usize) -> io::Result<()> {
 
 #[cfg(unix)]
 fn acquire_local_stdio_budget_permit() -> io::Result<Option<Arc<OwnedSemaphorePermit>>> {
-    let Some(budget) = LOCAL_STDIO_PROCESS_BUDGET.as_ref() else {
+    let budget = LOCAL_STDIO_PROCESS_BUDGET
+        .as_ref()
+        .map_err(|message| io::Error::other(message.clone()))?;
+    let Some(budget) = budget else {
         return Ok(None);
     };
     Arc::clone(budget)
@@ -893,7 +913,7 @@ mod tests {
         limit.rlim_cur = test_soft_limit;
         // SAFETY: `limit` is initialized and keeps the existing hard limit.
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
-        assert_eq!(local_stdio_server_capacity(), Some(1));
+        assert_eq!(local_stdio_server_capacity().unwrap(), Some(1));
 
         let command = StdioServerCommand::new(
             "/usr/bin/touch".into(),
