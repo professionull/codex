@@ -105,6 +105,8 @@ mod thread_processor_behavior_tests {
     }
 
     use super::super::*;
+    #[cfg(unix)]
+    use crate::error_code::OVERLOADED_ERROR_CODE;
     use crate::outgoing_message::OutgoingEnvelope;
     use crate::outgoing_message::OutgoingMessage;
     use anyhow::Result;
@@ -628,6 +630,25 @@ mod thread_processor_behavior_tests {
             "unexpected error message: {}",
             error.message
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_load_error_classifies_wrapped_file_descriptor_exhaustion() {
+        let err = std::io::Error::other(std::io::Error::other(std::io::Error::from_raw_os_error(
+            libc::ENFILE,
+        )));
+
+        let error = config_load_error(&err);
+
+        assert_eq!(error.code, OVERLOADED_ERROR_CODE);
+        assert_eq!(error.data, Some(json!({ "reason": "resourceExhausted" })));
+        assert!(
+            error
+                .message
+                .starts_with("resource exhausted while loading configuration (file descriptors):")
+        );
+        assert!(!error.message.contains("invalid"));
     }
 
     #[test]
