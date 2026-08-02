@@ -842,7 +842,6 @@ async fn eviction_first_then_activation_reloads_history_and_delivers() {
             spawned_agent.thread_id,
             communication.clone(),
             AgentCommunicationContext::new(AgentCommunicationKind::Message, ThreadId::new()),
-            /*parent_turn_id*/ None,
         )
         .await
         .expect("reloaded child should accept delivery");
