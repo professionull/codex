@@ -578,6 +578,12 @@ async fn shutdown_session_runtime(sess: &Arc<Session>) {
         startup_prewarm.abort().await;
     }
     let _ = sess.conversation.shutdown().await;
+    // Prevent an in-flight turn from restoring its checked-out Responses WebSocket after the
+    // session runtime has begun shutting down. Retained thread metadata must not retain a live
+    // provider connection after the runtime itself is terminal.
+    sess.services
+        .model_client
+        .shutdown_cached_websocket_session();
     sess.abort_all_tasks(TurnAbortReason::Interrupted).await;
     sess.services
         .unified_exec_manager
