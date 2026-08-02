@@ -726,42 +726,53 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn local_stdio_budget_permit_follows_stdio_cohort_lifetime() {
+    async fn sequential_local_stdio_cohorts_reuse_budget_with_retained_process_handles() {
         let budget = Arc::new(Semaphore::new(1));
-        let permit = Arc::new(Arc::clone(&budget).try_acquire_owned().unwrap());
+        let mut retained_processes = Vec::new();
 
-        let mut command = Command::new("/bin/sh");
-        command
-            .arg("-c")
-            .arg("sleep 60")
-            .kill_on_drop(true)
-            .process_group(0);
-        let (inner, stderr) = LocalStdioTransport::spawn(command, "test".to_string()).unwrap();
-        let stderr_permit = Arc::clone(&permit);
-        let stderr_task = tokio::spawn(async move {
-            let _stderr_permit = stderr_permit;
-            let mut reader = BufReader::new(stderr.expect("stderr pipe")).lines();
-            while reader.next_line().await.unwrap().is_some() {}
-        });
-        let process_id = inner.id().expect("spawned process id");
-        let process = StdioServerProcessHandle::local(
-            "test".to_string(),
-            Some(LocalProcessTerminator::new(process_id)),
-        );
-        let mut transport = StdioServerTransport {
-            inner: StdioServerTransportInner::LocalModern(inner),
-            process: process.clone(),
-            _local_stdio_budget_permit: Some(permit),
-        };
+        for _ in 0..8 {
+            let permit = Arc::new(Arc::clone(&budget).try_acquire_owned().unwrap());
+            let mut command = Command::new("/bin/sh");
+            command
+                .arg("-c")
+                .arg("sleep 60")
+                .kill_on_drop(true)
+                .process_group(0);
+            let (inner, stderr) = LocalStdioTransport::spawn(command, "test".to_string()).unwrap();
+            let stderr_permit = Arc::clone(&permit);
+            let stderr_task = tokio::spawn(async move {
+                let _stderr_permit = stderr_permit;
+                let mut reader = BufReader::new(stderr.expect("stderr pipe")).lines();
+                while reader.next_line().await.unwrap().is_some() {}
+            });
+            let process_id = inner.id().expect("spawned process id");
+            let process = StdioServerProcessHandle::local(
+                "test".to_string(),
+                Some(LocalProcessTerminator::new(process_id)),
+            );
+            let mut transport = StdioServerTransport {
+                inner: StdioServerTransportInner::LocalModern(inner),
+                process: process.clone(),
+                _local_stdio_budget_permit: Some(permit),
+            };
+            retained_processes.push(process);
 
-        assert_eq!(budget.available_permits(), 0);
-        process.terminate().await.unwrap();
-        assert_eq!(budget.available_permits(), 0);
-        transport.close().await.unwrap();
-        stderr_task.await.unwrap();
-        assert_eq!(budget.available_permits(), 0);
-        drop(transport);
-        assert_eq!(budget.available_permits(), 1);
+            assert_eq!(budget.available_permits(), 0);
+            retained_processes
+                .last()
+                .unwrap()
+                .terminate()
+                .await
+                .unwrap();
+            assert_eq!(budget.available_permits(), 0);
+            transport.close().await.unwrap();
+            stderr_task.await.unwrap();
+            assert_eq!(budget.available_permits(), 0);
+            drop(transport);
+            assert_eq!(budget.available_permits(), 1);
+        }
+
+        assert_eq!(retained_processes.len(), 8);
     }
 
     #[test]
