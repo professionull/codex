@@ -550,6 +550,7 @@ fn create_test_manager_with_failed_apps_startup(
     let client: ManagedClientFuture = futures::future::ready(Err(StartupOutcomeError::Failed {
         error: "startup failed".to_string(),
         is_authentication_required: false,
+        is_resource_exhausted: false,
     }))
     .boxed()
     .shared();
@@ -2359,6 +2360,7 @@ async fn list_all_tools_uses_shared_codex_apps_cache_when_client_startup_fails()
         StartupOutcomeError::Failed {
             error: "startup failed".to_string(),
             is_authentication_required: false,
+            is_resource_exhausted: false,
         },
     ))
     .boxed()
@@ -2498,6 +2500,7 @@ async fn later_tool_list_retries_after_failed_reconnect_and_keeps_cached_tools()
                 Err(StartupOutcomeError::Failed {
                     error: "recreated startup failed".to_string(),
                     is_authentication_required: false,
+                    is_resource_exhausted: false,
                 })
             } else {
                 Ok(recovered_client)
@@ -3227,6 +3230,7 @@ fn mcp_startup_failure_reason_requires_existing_oauth_and_auth_failure() {
         let error = StartupOutcomeError::Failed {
             error: "startup failed".to_string(),
             is_authentication_required,
+            is_resource_exhausted: false,
         };
 
         assert_eq!(
@@ -3235,6 +3239,20 @@ fn mcp_startup_failure_reason_requires_existing_oauth_and_auth_failure() {
             "auth_state={auth_state:?}, is_authentication_required={is_authentication_required}"
         );
     }
+}
+
+#[test]
+fn mcp_startup_failure_reason_reports_resource_exhaustion_without_auth_state() {
+    let error = StartupOutcomeError::Failed {
+        error: "local MCP stdio process budget exhausted".to_string(),
+        is_authentication_required: false,
+        is_resource_exhausted: true,
+    };
+
+    assert_eq!(
+        mcp_startup_failure_reason(/*auth_state*/ None, &error),
+        Some(McpStartupFailureReason::ResourceExhausted)
+    );
 }
 
 #[test]

@@ -3765,6 +3765,7 @@ pub enum McpStartupStatus {
 #[ts(rename_all = "snake_case")]
 pub enum McpStartupFailureReason {
     ReauthenticationRequired,
+    ResourceExhausted,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS, Default)]
@@ -6255,7 +6256,7 @@ mod tests {
                 server: "srv".to_string(),
                 status: McpStartupStatus::Failed {
                     error: "boom".to_string(),
-                    reason: Some(McpStartupFailureReason::ReauthenticationRequired),
+                    reason: Some(McpStartupFailureReason::ResourceExhausted),
                 },
             }),
         };
@@ -6265,10 +6266,7 @@ mod tests {
         assert_eq!(value["msg"]["server"], "srv");
         assert_eq!(value["msg"]["status"]["state"], "failed");
         assert_eq!(value["msg"]["status"]["error"], "boom");
-        assert_eq!(
-            value["msg"]["status"]["reason"],
-            "reauthentication_required"
-        );
+        assert_eq!(value["msg"]["status"]["reason"], "resource_exhausted");
         Ok(())
     }
 

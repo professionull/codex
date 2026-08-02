@@ -55,6 +55,9 @@ pub(super) fn mcp_startup_failure_reason(
     auth_state: Option<McpAuthState>,
     error: &StartupOutcomeError,
 ) -> Option<McpStartupFailureReason> {
+    if error.is_resource_exhausted() {
+        return Some(McpStartupFailureReason::ResourceExhausted);
+    }
     if !error.is_authentication_required() {
         return None;
     }

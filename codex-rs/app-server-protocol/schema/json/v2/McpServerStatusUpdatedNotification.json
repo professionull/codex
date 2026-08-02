@@ -3,7 +3,8 @@
   "definitions": {
     "McpServerStartupFailureReason": {
       "enum": [
-        "reauthenticationRequired"
+        "reauthenticationRequired",
+        "resourceExhausted"
       ],
       "type": "string"
     },
