@@ -134,6 +134,22 @@ pub(super) enum EnsureConversationListenerResult {
     ConnectionClosed,
 }
 
+pub(super) async fn acquire_thread_input_admission<'a>(
+    thread_list_state_permit: &'a Semaphore,
+    pending_thread_unloads: &Mutex<HashSet<ThreadId>>,
+    thread_id: ThreadId,
+) -> Result<SemaphorePermit<'a>, JSONRPCErrorError> {
+    let permit = thread_list_state_permit.acquire().await.map_err(|err| {
+        internal_error(format!("failed to acquire thread list state permit: {err}"))
+    })?;
+    if pending_thread_unloads.lock().await.contains(&thread_id) {
+        return Err(invalid_request(format!(
+            "thread {thread_id} is closing; retry input after the thread is closed"
+        )));
+    }
+    Ok(permit)
+}
+
 #[expect(
     clippy::await_holding_invalid_type,
     reason = "listener subscription must be serialized against pending unloads"
@@ -213,6 +229,10 @@ pub(super) fn log_listener_attach_result(
     }
 }
 
+#[expect(
+    clippy::await_holding_invalid_type,
+    reason = "delayed unload eligibility must stay serialized against listener subscriptions"
+)]
 pub(super) async fn ensure_listener_task_running(
     listener_task_context: ListenerTaskContext,
     conversation_id: ThreadId,
@@ -359,12 +379,20 @@ pub(super) async fn ensure_listener_task_running(
                         unloading_state.note_thread_activity_observed();
                         continue;
                     }
+                    let Ok(_thread_list_state_permit) = thread_list_state_permit.acquire().await else {
+                        break;
+                    };
                     {
                         let mut pending_thread_unloads = pending_thread_unloads.lock().await;
                         if pending_thread_unloads.contains(&conversation_id) {
                             continue;
                         }
-                        if !unloading_state.should_unload_now() {
+                        if !unloading_state.should_unload_now()
+                            || matches!(conversation.agent_status().await, AgentStatus::Running)
+                            || conversation
+                                .has_active_turn_or_pending_mailbox_input()
+                                .await
+                        {
                             continue;
                         }
                         pending_thread_unloads.insert(conversation_id);
@@ -457,6 +485,7 @@ pub(super) async fn trim_warm_retained_root_threads(listener_task_context: &List
                 .await
                 .is_empty()
             || matches!(thread.agent_status().await, AgentStatus::Running)
+            || thread.has_active_turn_or_pending_mailbox_input().await
         {
             continue;
         }
@@ -560,6 +589,10 @@ async fn unload_thread_without_subscribers_and_wait(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "thread_lifecycle_tests.rs"]
+mod tests;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_thread_listener_command(

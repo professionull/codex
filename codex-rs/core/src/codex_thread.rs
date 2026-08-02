@@ -294,6 +294,48 @@ impl CodexThread {
             .await
     }
 
+    /// Waits for Core to begin processing user input while retaining the
+    /// submission ID assigned before admission.
+    ///
+    /// Codex 0.146 predates the explicit user-message admission channel. Its
+    /// agent-status watch is the durable boundary available to the backport:
+    /// an idle thread must leave its previous status after submission, while
+    /// an already-running thread is protected from unload by that status.
+    pub async fn submit_user_input_and_wait_for_admission_with_submission_id(
+        &self,
+        op: Op,
+        trace: Option<W3cTraceContext>,
+        client_user_message_id: Option<String>,
+    ) -> CodexResult<String> {
+        if !matches!(op, Op::UserInput { .. }) {
+            return Err(CodexErr::InvalidRequest(
+                "user message admission requires user input".to_string(),
+            ));
+        }
+        let mut status = self.subscribe_status();
+        let already_running = matches!(*status.borrow(), AgentStatus::Running);
+        let submission_id = self
+            .submit_user_input_with_client_user_message_id(op, trace, client_user_message_id)
+            .await?;
+        if already_running {
+            return Ok(submission_id);
+        }
+
+        status
+            .changed()
+            .await
+            .map_err(|_| CodexErr::InternalAgentDied)?;
+        Ok(submission_id)
+    }
+
+    /// Returns whether this thread has admitted work or queued mailbox input
+    /// that must survive an unload eligibility check.
+    pub async fn has_active_turn_or_pending_mailbox_input(&self) -> bool {
+        self.session
+            .has_active_turn_or_pending_mailbox_input()
+            .await
+    }
+
     /// Persist whether this thread is eligible for future memory generation.
     pub async fn set_thread_memory_mode(&self, mode: ThreadMemoryMode) -> anyhow::Result<()> {
         self.session.set_thread_memory_mode(mode).await
