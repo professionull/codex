@@ -35,6 +35,256 @@ use tempfile::TempDir;
 use tokio::time::timeout;
 
 const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[tokio::test]
+async fn thread_start_under_pressure_unloads_an_idle_unsubscribed_root() -> Result<()> {
+    let server = create_mock_responses_server_repeating_assistant("Done").await;
+    let codex_home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri())
+        .with_sandbox_mode("danger-full-access")
+        .write(codex_home.path())?;
+
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+
+    let mut warm_thread_ids = Vec::new();
+    for _ in 0..4 {
+        let thread_id = mcp
+            .start_thread(ThreadStartParams {
+                model: Some("mock-model".to_string()),
+                ..Default::default()
+            })
+            .await?
+            .thread
+            .id;
+        let unsubscribe: ThreadUnsubscribeResponse = mcp
+            .request(|request_id| ClientRequest::ThreadUnsubscribe {
+                request_id,
+                params: ThreadUnsubscribeParams {
+                    thread_id: thread_id.clone(),
+                },
+            })
+            .await?;
+        assert_eq!(unsubscribe.status, ThreadUnsubscribeStatus::Unsubscribed);
+        warm_thread_ids.push(thread_id);
+    }
+    let evicted_thread_id = warm_thread_ids
+        .iter()
+        .min()
+        .cloned()
+        .expect("four warm threads");
+
+    let replacement_thread_id = mcp
+        .start_thread(ThreadStartParams {
+            model: Some("mock-model".to_string()),
+            ..Default::default()
+        })
+        .await?
+        .thread
+        .id;
+
+    let ThreadLoadedListResponse { mut data, .. } = mcp
+        .request(|request_id| ClientRequest::ThreadLoadedList {
+            request_id,
+            params: ThreadLoadedListParams::default(),
+        })
+        .await?;
+    let mut retained_thread_ids = warm_thread_ids
+        .into_iter()
+        .filter(|thread_id| thread_id != &evicted_thread_id)
+        .collect::<Vec<_>>();
+    retained_thread_ids.push(replacement_thread_id);
+    data.sort();
+    retained_thread_ids.sort();
+    assert_eq!(data, retained_thread_ids);
+    assert!(!data.contains(&evicted_thread_id));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn thread_start_does_not_count_subscribed_roots_against_warm_budget() -> Result<()> {
+    let server = create_mock_responses_server_repeating_assistant("Done").await;
+    let codex_home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri())
+        .with_sandbox_mode("danger-full-access")
+        .write(codex_home.path())?;
+
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+
+    let mut expected_thread_ids = Vec::new();
+    for _ in 0..5 {
+        expected_thread_ids.push(
+            mcp.start_thread(ThreadStartParams {
+                model: Some("mock-model".to_string()),
+                ..Default::default()
+            })
+            .await?
+            .thread
+            .id,
+        );
+    }
+
+    let ThreadLoadedListResponse { mut data, .. } = mcp
+        .request(|request_id| ClientRequest::ThreadLoadedList {
+            request_id,
+            params: ThreadLoadedListParams::default(),
+        })
+        .await?;
+    data.sort();
+    expected_thread_ids.sort();
+    assert_eq!(data, expected_thread_ids);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn thread_start_does_not_evict_running_unsubscribed_root_under_warm_pressure() -> Result<()> {
+    let tool_arguments = serde_json::to_string(&json!({}))?;
+    let (server, mut completions) = start_streaming_sse_server(vec![
+        vec![StreamingSseChunk {
+            gate: None,
+            body: responses::sse(vec![
+                responses::ev_response_created("resp-running-1"),
+                responses::ev_function_call("wait-call", "wait_forever", &tool_arguments),
+                responses::ev_completed("resp-running-1"),
+            ]),
+        }],
+        vec![StreamingSseChunk {
+            gate: None,
+            body: responses::sse(vec![
+                responses::ev_response_created("resp-running-2"),
+                responses::ev_assistant_message("msg-running", "Done"),
+                responses::ev_completed("resp-running-2"),
+            ]),
+        }],
+    ])
+    .await;
+    let first_response_completed = completions.remove(0);
+    let final_response_completed = completions.remove(0);
+    let codex_home = TempDir::new()?;
+    MockResponsesConfig::new(server.uri())
+        .with_sandbox_mode("danger-full-access")
+        .write(codex_home.path())?;
+
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+
+    // A pending dynamic-tool request keeps this root running after its last
+    // subscriber detaches.
+    let running_thread_id = mcp
+        .start_thread(ThreadStartParams {
+            model: Some("mock-model".to_string()),
+            dynamic_tools: Some(vec![DynamicToolSpec::Function(DynamicToolFunctionSpec {
+                name: "wait_forever".to_string(),
+                description: "Keeps the turn active".to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false,
+                }),
+                defer_loading: false,
+            })]),
+            ..Default::default()
+        })
+        .await?
+        .thread
+        .id;
+    let _: TurnStartResponse = mcp
+        .request(|request_id| ClientRequest::TurnStart {
+            request_id,
+            params: TurnStartParams {
+                thread_id: running_thread_id.clone(),
+                client_user_message_id: None,
+                input: vec![V2UserInput::Text {
+                    text: "call wait_forever".to_string(),
+                    text_elements: Vec::new(),
+                }],
+                ..Default::default()
+            },
+        })
+        .await?;
+    let server_request = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_request_message(),
+    )
+    .await??;
+    let (tool_request_id, _) = match server_request {
+        ServerRequest::DynamicToolCall { request_id, params } => (request_id, params),
+        other => panic!("expected DynamicToolCall request, got {other:?}"),
+    };
+    let unsubscribe: ThreadUnsubscribeResponse = mcp
+        .request(|request_id| ClientRequest::ThreadUnsubscribe {
+            request_id,
+            params: ThreadUnsubscribeParams {
+                thread_id: running_thread_id.clone(),
+            },
+        })
+        .await?;
+    assert_eq!(unsubscribe.status, ThreadUnsubscribeStatus::Unsubscribed);
+
+    for _ in 0..4 {
+        let warm_thread_id = mcp
+            .start_thread(ThreadStartParams {
+                model: Some("mock-model".to_string()),
+                ..Default::default()
+            })
+            .await?
+            .thread
+            .id;
+        let unsubscribe: ThreadUnsubscribeResponse = mcp
+            .request(|request_id| ClientRequest::ThreadUnsubscribe {
+                request_id,
+                params: ThreadUnsubscribeParams {
+                    thread_id: warm_thread_id,
+                },
+            })
+            .await?;
+        assert_eq!(unsubscribe.status, ThreadUnsubscribeStatus::Unsubscribed);
+    }
+    mcp.start_thread(ThreadStartParams {
+        model: Some("mock-model".to_string()),
+        ..Default::default()
+    })
+    .await?;
+
+    let ThreadLoadedListResponse { data, .. } = mcp
+        .request(|request_id| ClientRequest::ThreadLoadedList {
+            request_id,
+            params: ThreadLoadedListParams::default(),
+        })
+        .await?;
+    assert!(data.contains(&running_thread_id));
+
+    mcp.send_response(
+        tool_request_id,
+        serde_json::to_value(DynamicToolCallResponse {
+            content_items: vec![DynamicToolCallOutputContentItem::InputText {
+                text: "done".to_string(),
+            }],
+            success: true,
+        })?,
+    )
+    .await?;
+    timeout(DEFAULT_READ_TIMEOUT, first_response_completed).await??;
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        server.wait_for_request_count(/*count*/ 2),
+    )
+    .await?;
+    timeout(DEFAULT_READ_TIMEOUT, final_response_completed).await??;
+    server.shutdown().await;
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn thread_unsubscribe_keeps_thread_loaded_until_idle_timeout() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;

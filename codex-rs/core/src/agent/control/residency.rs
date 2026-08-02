@@ -84,6 +84,13 @@ impl V2Residency {
         capacity: usize,
         protected_thread_id: Option<ThreadId>,
     ) -> CodexResult<V2ResidencySlot> {
+        // A terminal resident still owns its thread runtime until eviction. Reclaim every
+        // unloadable runtime before admitting another resident, even when the logical residency
+        // limit has spare capacity.
+        while self
+            .try_unload_one_resident(manager, protected_thread_id)
+            .await
+        {}
         loop {
             if self.try_reserve_pending_slot(capacity) {
                 return Ok(V2ResidencySlot {

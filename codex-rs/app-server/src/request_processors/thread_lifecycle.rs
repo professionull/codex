@@ -1,8 +1,10 @@
 use super::*;
 use crate::extensions::send_thread_warning;
 use codex_protocol::config_types::MultiAgentMode;
+use codex_protocol::protocol::SessionSource;
 
 pub(super) const THREAD_UNLOADING_DELAY: Duration = Duration::from_secs(30 * 60);
+pub(super) const MAX_WARM_RETAINED_ROOT_THREADS: usize = 4;
 
 #[derive(Clone)]
 pub(super) struct ListenerTaskContext {
@@ -399,6 +401,90 @@ pub(super) async fn wait_for_thread_shutdown(thread: &Arc<CodexThread>) -> Threa
     }
 }
 
+/// Trim inactive unsubscribed app-server roots before loading another root,
+/// without weakening the normal 30-minute warm-retention window below the
+/// warm-cache budget. Callers must hold
+/// `thread_list_state_permit` until the new thread has been inserted and
+/// subscribed so concurrent starts cannot race the budget or evict the new
+/// thread before its listener attaches.
+#[expect(
+    clippy::await_holding_invalid_type,
+    reason = "pressure eviction must be serialized against reconnect subscriptions"
+)]
+pub(super) async fn trim_warm_retained_root_threads(listener_task_context: &ListenerTaskContext) {
+    let mut warm_retained_root_threads = Vec::new();
+    for thread_id in listener_task_context.thread_manager.list_thread_ids().await {
+        let Ok(thread) = listener_task_context
+            .thread_manager
+            .get_thread(thread_id)
+            .await
+        else {
+            continue;
+        };
+        let config_snapshot = thread.config_snapshot().await;
+        if !matches!(config_snapshot.session_source, SessionSource::SubAgent(_))
+            && listener_task_context
+                .thread_state_manager
+                .subscribed_connection_ids(thread_id)
+                .await
+                .is_empty()
+            && !matches!(thread.agent_status().await, AgentStatus::Running)
+        {
+            warm_retained_root_threads.push((thread_id, thread));
+        }
+    }
+
+    let required_evictions = warm_retained_root_threads
+        .len()
+        .saturating_sub(MAX_WARM_RETAINED_ROOT_THREADS - 1);
+    if required_evictions == 0 {
+        return;
+    }
+
+    // Codex-generated thread IDs are UUIDv7, so their string order gives a
+    // stable oldest-first preference without another unbounded activity index.
+    warm_retained_root_threads.sort_by_key(|(thread_id, _)| thread_id.to_string());
+    let mut completed_evictions = 0;
+    for (thread_id, thread) in warm_retained_root_threads {
+        // This lock is the subscription/teardown gate used by
+        // `ensure_conversation_listener`. Recheck eligibility while holding it
+        // so a reconnect cannot race the pressure eviction.
+        let mut pending_thread_unloads = listener_task_context.pending_thread_unloads.lock().await;
+        if pending_thread_unloads.contains(&thread_id)
+            || !listener_task_context
+                .thread_state_manager
+                .subscribed_connection_ids(thread_id)
+                .await
+                .is_empty()
+            || matches!(thread.agent_status().await, AgentStatus::Running)
+        {
+            continue;
+        }
+        pending_thread_unloads.insert(thread_id);
+        drop(pending_thread_unloads);
+
+        info!(
+            "loaded root-thread budget reached; unloading inactive unsubscribed thread {thread_id}"
+        );
+        if unload_thread_without_subscribers_and_wait(
+            Arc::clone(&listener_task_context.thread_manager),
+            Arc::clone(&listener_task_context.outgoing),
+            Arc::clone(&listener_task_context.pending_thread_unloads),
+            listener_task_context.thread_state_manager.clone(),
+            listener_task_context.thread_watch_manager.clone(),
+            thread_id,
+            thread,
+        )
+        .await
+        {
+            completed_evictions += 1;
+            if completed_evictions == required_evictions {
+                return;
+            }
+        }
+    }
+}
+
 pub(super) async fn unload_thread_without_subscribers(
     thread_manager: Arc<ThreadManager>,
     outgoing: Arc<OutgoingMessageSender>,
@@ -410,6 +496,29 @@ pub(super) async fn unload_thread_without_subscribers(
 ) {
     info!("thread {thread_id} has no subscribers and is idle; shutting down");
 
+    tokio::spawn(async move {
+        unload_thread_without_subscribers_and_wait(
+            thread_manager,
+            outgoing,
+            pending_thread_unloads,
+            thread_state_manager,
+            thread_watch_manager,
+            thread_id,
+            thread,
+        )
+        .await;
+    });
+}
+
+async fn unload_thread_without_subscribers_and_wait(
+    thread_manager: Arc<ThreadManager>,
+    outgoing: Arc<OutgoingMessageSender>,
+    pending_thread_unloads: Arc<Mutex<HashSet<ThreadId>>>,
+    thread_state_manager: ThreadStateManager,
+    thread_watch_manager: ThreadWatchManager,
+    thread_id: ThreadId,
+    thread: Arc<CodexThread>,
+) -> bool {
     // Any pending app-server -> client requests for this thread can no longer be
     // answered; cancel their callbacks before shutdown/unload.
     outgoing
@@ -417,38 +526,39 @@ pub(super) async fn unload_thread_without_subscribers(
         .await;
     thread_state_manager.remove_thread_state(thread_id).await;
 
-    tokio::spawn(async move {
-        match wait_for_thread_shutdown(&thread).await {
-            ThreadShutdownResult::Complete => {
-                if thread_manager.remove_thread(&thread_id).await.is_none() {
-                    info!("thread {thread_id} was already removed before teardown finalized");
-                    thread_watch_manager
-                        .remove_thread(&thread_id.to_string())
-                        .await;
-                    pending_thread_unloads.lock().await.remove(&thread_id);
-                    return;
-                }
+    match wait_for_thread_shutdown(&thread).await {
+        ThreadShutdownResult::Complete => {
+            if thread_manager.remove_thread(&thread_id).await.is_none() {
+                info!("thread {thread_id} was already removed before teardown finalized");
                 thread_watch_manager
                     .remove_thread(&thread_id.to_string())
                     .await;
-                let notification = ThreadClosedNotification {
-                    thread_id: thread_id.to_string(),
-                };
-                outgoing
-                    .send_server_notification(ServerNotification::ThreadClosed(notification))
-                    .await;
                 pending_thread_unloads.lock().await.remove(&thread_id);
+                return true;
             }
-            ThreadShutdownResult::SubmitFailed => {
-                pending_thread_unloads.lock().await.remove(&thread_id);
-                warn!("failed to submit Shutdown to thread {thread_id}");
-            }
-            ThreadShutdownResult::TimedOut => {
-                pending_thread_unloads.lock().await.remove(&thread_id);
-                warn!("thread {thread_id} shutdown timed out; leaving thread loaded");
-            }
+            thread_watch_manager
+                .remove_thread(&thread_id.to_string())
+                .await;
+            let notification = ThreadClosedNotification {
+                thread_id: thread_id.to_string(),
+            };
+            outgoing
+                .send_server_notification(ServerNotification::ThreadClosed(notification))
+                .await;
+            pending_thread_unloads.lock().await.remove(&thread_id);
+            true
         }
-    });
+        ThreadShutdownResult::SubmitFailed => {
+            pending_thread_unloads.lock().await.remove(&thread_id);
+            warn!("failed to submit Shutdown to thread {thread_id}");
+            false
+        }
+        ThreadShutdownResult::TimedOut => {
+            pending_thread_unloads.lock().await.remove(&thread_id);
+            warn!("thread {thread_id} shutdown timed out; leaving thread loaded");
+            false
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

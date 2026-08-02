@@ -1,6 +1,7 @@
 use crate::StartThreadOptions;
 use crate::ThreadManager;
 use crate::agent::AgentControl;
+use crate::agent::AgentStatus;
 use crate::codex_thread::CodexThread;
 use crate::config::Config;
 use crate::config::test_config;
@@ -20,10 +21,10 @@ use pretty_assertions::assert_eq;
 use std::sync::Arc;
 
 #[tokio::test]
-async fn residency_slot_reservation_unloads_oldest_idle_v2_agent() {
+async fn residency_slot_reservation_eagerly_unloads_all_terminal_v2_agents_below_capacity() {
     let mut config = test_config().await;
     let _ = config.features.enable(Feature::MultiAgentV2);
-    config.multi_agent_v2.max_concurrent_threads_per_session = 2;
+    config.multi_agent_v2.max_concurrent_threads_per_session = 10;
     let temp_home = tempfile::tempdir().expect("create temp home");
     config.codex_home = temp_home.path().to_path_buf().try_into().unwrap();
     config.cwd = temp_home.path().to_path_buf().try_into().unwrap();
@@ -47,24 +48,39 @@ async fn residency_slot_reservation_unloads_oldest_idle_v2_agent() {
     let first =
         spawn_v2_subagent(&control, &state, config.clone(), root.thread_id, "worker-1").await;
     first_slot.commit(first.thread_id);
-    mark_thread_completed(first.thread.as_ref()).await;
 
     let second_slot = control
         .reserve_v2_residency_slot(&state, &config, /*protected_thread_id*/ None)
         .await
-        .expect("second resident slot should evict the first idle agent");
-    match manager.get_thread(first.thread_id).await {
-        Err(err) => match err.details() {
-            CodexErrorDetails::ThreadNotFound(thread_id) => assert_eq!(*thread_id, first.thread_id),
-            _ => panic!("expected evicted thread to be missing, got {err:?}"),
-        },
-        Ok(_) => panic!("expected evicted thread to be missing"),
-    }
-    let second = spawn_v2_subagent(&control, &state, config, root.thread_id, "worker-2").await;
+        .expect("second resident slot");
+    let second =
+        spawn_v2_subagent(&control, &state, config.clone(), root.thread_id, "worker-2").await;
     second_slot.commit(second.thread_id);
+    mark_thread_completed(first.thread.as_ref()).await;
+    mark_thread_completed(second.thread.as_ref()).await;
+
+    let third_slot = control
+        .reserve_v2_residency_slot(&state, &config, /*protected_thread_id*/ None)
+        .await
+        .expect("third resident slot should evict all terminal agents below capacity");
+    assert_eq!(first.thread.agent_status().await, AgentStatus::Shutdown);
+    assert_eq!(second.thread.agent_status().await, AgentStatus::Shutdown);
+    for evicted_thread_id in [first.thread_id, second.thread_id] {
+        match manager.get_thread(evicted_thread_id).await {
+            Err(err) => match err.details() {
+                CodexErrorDetails::ThreadNotFound(thread_id) => {
+                    assert_eq!(*thread_id, evicted_thread_id);
+                }
+                _ => panic!("expected evicted thread to be missing, got {err:?}"),
+            },
+            Ok(_) => panic!("expected evicted thread to be missing"),
+        }
+    }
+    let third = spawn_v2_subagent(&control, &state, config, root.thread_id, "worker-3").await;
+    third_slot.commit(third.thread_id);
 
     assert!(manager.get_thread(root.thread_id).await.is_ok());
-    assert!(manager.get_thread(second.thread_id).await.is_ok());
+    assert!(manager.get_thread(third.thread_id).await.is_ok());
 }
 
 #[tokio::test]
